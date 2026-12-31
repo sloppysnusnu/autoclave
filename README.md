@@ -5,7 +5,7 @@ Offline, zero-dependency static security & integrity linter and trigger-collisio
 - **Stdlib-only Python >= 3.11** — no third-party packages, no API keys, no telemetry, no proxies.
 - **Multi-harness** — Antigravity, Claude Code, Cursor, Codex, and Gemini CLI in one pass.
 - **Security + routing** — catches prompt injection, tool poisoning, unpinned runners, wildcard binds, secret leaks, and `SKILL.md` trigger collisions.
-- **MIT licensed** — see [LICENSE](LICENSE).
+- **MIT licensed** — see [LICENSE](https://github.com/sloppysnusnu/autoclave/blob/main/LICENSE).
 
 ## Quick Start
 
