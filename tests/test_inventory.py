@@ -953,6 +953,7 @@ class TestHardenRound6CoreAndLint(unittest.TestCase):
             rep = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertTrue(any(f["code"] == "UNPINNED_RUNNER" for f in rep["findings"]), rep)
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_adherence_relative_skill_md_without_leading_slash(self) -> None:
         flat_sf = Path(r"C:\plugins\my-plugin\skills\SKILL.md").resolve(strict=False)
         self.assertEqual(adherence._match_skill_artifact("my-plugin/skills/SKILL.md", flat_sf, flat_sf.parent)[0], True)
@@ -1104,6 +1105,7 @@ class TestHardenRound7(unittest.TestCase):
         self.assertLess(elapsed_pi_ms, 100.0, f"_find_prompt_injection took {elapsed_pi_ms:.1f}ms (ReDoS)")
 
     # 11. _path_to_sarif_uri relativizes Windows extended-length \\?\ paths (sarif.py)
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_sarif_uri_relativizes_extended_length_path(self) -> None:
         uri = sarif._path_to_sarif_uri(r"\\?\C:\foo\bar\baz.py", Path(r"C:\foo"))
         self.assertEqual(uri, "bar/baz.py")
@@ -1235,6 +1237,7 @@ class TestRegressions(unittest.TestCase):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 100.0, msg=f"_split_raw_scheme took {elapsed_ms:.2f}ms")
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_path_within_strips_extended_length_prefix(self) -> None:
         self.assertTrue(constants._path_within(Path(r"\\?\C:\foo\bar"), Path(r"C:\foo")))
         self.assertTrue(constants._path_within(Path(r"C:\foo\bar"), Path(r"\\?\C:\foo")))

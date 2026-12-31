@@ -349,7 +349,7 @@ def _compile_skill_script_patterns(skill_dir: Path) -> list[tuple[str, re.Patter
         rel_low = rel_posix.lower()
         abs_low = _norm_slash_path(str(sf.resolve())).lower()
         abs_re = re.compile(
-            rf"(?:(?<=file:///)|(?<=file://localhost/)|(?<=//\?/)|(?<![a-z0-9_./-])){re.escape(abs_low)}(?![a-z0-9_.-])"
+            rf"(?:(?<=file:///)|(?<=file://)|(?<=file://localhost/)|(?<=file://localhost)|(?<=//\?/)|(?<![a-z0-9_./-])){re.escape(abs_low)}(?![a-z0-9_.-])"
         )
         rel_re = re.compile(
             rf"(?:^|(?<=[\s\"'`=;|&(:])|(?<=\./)){re.escape(rel_low)}(?![a-z0-9_.-])"

