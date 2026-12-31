@@ -4,13 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoclave"
-version = "1.0.1"
+version = "1.0.2"
 description = "Offline, zero-dependency static security and integrity linter for AI agent skills, plugins, rules, hooks, and MCP configs."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/sloppysnusnu/autoclave"
+Repository = "https://github.com/sloppysnusnu/autoclave"
+Issues = "https://github.com/sloppysnusnu/autoclave/issues"
 
 [project.scripts]
 autoclave = "autoclave.lib.cli:main"
