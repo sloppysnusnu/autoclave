@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoclave"
-version = "1.0.3"
+version = "1.0.4"
 description = "Offline, zero-dependency static security & integrity linter and trigger-collision optimizer for AI agent skills, plugins, rules, hooks, and MCP configs."
 readme = "README.md"
 license = "MIT"

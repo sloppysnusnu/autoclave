@@ -197,6 +197,13 @@ class TestPyprojectPackaging(unittest.TestCase):
         self.assertEqual(data["project"]["license-files"], ["LICENSE"])
         self.assertNotIn("data-files", st)
 
+        manifest_path = PLUGIN_ROOT / "MANIFEST.in"
+        self.assertTrue(manifest_path.is_file(), "MANIFEST.in must exist so sdist includes test fixtures")
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        self.assertIn("recursive-include tests *.py", manifest_text)
+        self.assertIn("action.yml", manifest_text)
+        self.assertIn("plugin.json", manifest_text)
+
 
 class TestCompositeGitHubAction(unittest.TestCase):
     def test_action_yml_structure_and_injection_safety(self) -> None:

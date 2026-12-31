@@ -29,7 +29,7 @@ autoclave-optimize prepare --help
 
 ### Sample `autoclave lint` Output
 
-`autoclave lint` prints JSON to stdout (or writes it with `--out <path>` and SARIF 2.1.0 with `--sarif-out <path>`):
+`autoclave lint` prints JSON to stdout (or writes it with `--out <path>` and SARIF 2.1.0 with `--sarif-out <path>`). Key fields shown (full schema in [schemas.md](https://github.com/sloppysnusnu/autoclave/blob/main/skills/skill-plugin-audit/references/schemas.md)):
 
 ```json
 {
@@ -43,7 +43,7 @@ autoclave-optimize prepare --help
       "severity": "ERROR",
       "code": "INLINE_SECRET",
       "path": "/abs/path/to/mcp_config.json",
-      "message": "Possible hardcoded secret/token at line 12 (<redacted>)",
+      "message": "Possible hardcoded secret/token at line 12 (ghp_...1a)",
       "line": 12
     }
   ]
@@ -55,7 +55,7 @@ Exit codes: `0` when findings are below `--fail-on`, `1` when findings meet `--f
 ### GitHub Actions (SARIF 2.1.0)
 
 ```yaml
-- uses: sloppysnusnu/autoclave@v1.0.3 # or ./ for a local checkout
+- uses: sloppysnusnu/autoclave@v1.0.4 # or ./ for a local checkout
   with:
     workspace: "."
     harness: "all"
