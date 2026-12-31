@@ -505,7 +505,6 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="optimizer_tools.py",
         description="Deterministic helper CLI for skill-trigger-optimizer.",
     )
     parser.add_argument("--audit-tools", help="Explicit path to skill-plugin-audit/scripts/audit_tools.py")

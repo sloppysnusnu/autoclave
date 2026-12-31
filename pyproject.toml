@@ -4,12 +4,41 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoclave"
-version = "1.0.2"
-description = "Offline, zero-dependency static security and integrity linter for AI agent skills, plugins, rules, hooks, and MCP configs."
+version = "1.0.3"
+description = "Offline, zero-dependency static security & integrity linter and trigger-collision optimizer for AI agent skills, plugins, rules, hooks, and MCP configs."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "sloppysnusnu" }]
+keywords = [
+    "ai-agents",
+    "mcp",
+    "skills",
+    "plugins",
+    "security",
+    "linter",
+    "static-analysis",
+    "sarif",
+    "prompt-injection",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini-cli",
+    "antigravity",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = []
 
 [project.urls]
@@ -19,6 +48,7 @@ Issues = "https://github.com/sloppysnusnu/autoclave/issues"
 
 [project.scripts]
 autoclave = "autoclave.lib.cli:main"
+autoclave-optimize = "autoclave.lib.cli:optimize_main"
 
 [tool.setuptools]
 packages = ["autoclave.lib", "autoclave.lib.yaml_frontmatter", "autoclave.skills"]

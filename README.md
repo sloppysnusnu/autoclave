@@ -7,20 +7,55 @@ Offline, zero-dependency static security & integrity linter and trigger-collisio
 - **Security + routing** — catches prompt injection, tool poisoning, unpinned runners, wildcard binds, secret leaks, and `SKILL.md` trigger collisions.
 - **MIT licensed** — see [LICENSE](https://github.com/sloppysnusnu/autoclave/blob/main/LICENSE).
 
+## Install
+
+```bash
+pip install autoclave
+# or run without installing
+uvx autoclave lint --workspace . --harness all --fail-on error
+# or with pipx
+pipx install autoclave
+```
+
 ## Quick Start
 
 ```bash
-# Run without installing (uvx)
-uvx --from . autoclave lint --workspace . --harness all --fail-on error --sarif-out autoclave.sarif
+# Lint the current workspace across all supported harnesses and emit SARIF 2.1.0
+autoclave lint --workspace . --harness all --fail-on error --sarif-out autoclave.sarif
 
-# Or run directly from the repo (stdlib only)
-python -B skills/skill-plugin-audit/scripts/audit_tools.py lint --harness all --fail-on error
+# Optimize an owned skill's YAML trigger description
+autoclave-optimize prepare --help
 ```
+
+### Sample `autoclave lint` Output
+
+`autoclave lint` prints JSON to stdout (or writes it with `--out <path>` and SARIF 2.1.0 with `--sarif-out <path>`):
+
+```json
+{
+  "status": "FAIL",
+  "skills_checked": 4,
+  "plugins_checked": 1,
+  "error_count": 1,
+  "warning_count": 0,
+  "findings": [
+    {
+      "severity": "ERROR",
+      "code": "INLINE_SECRET",
+      "path": "/abs/path/to/mcp_config.json",
+      "message": "Possible hardcoded secret/token at line 12 (<redacted>)",
+      "line": 12
+    }
+  ]
+}
+```
+
+Exit codes: `0` when findings are below `--fail-on`, `1` when findings meet `--fail-on` (`error` by default, or `warning` / `none`) or on runtime error, `2` on invalid flags or inputs. Full rule-code and report schema list: [schemas.md](https://github.com/sloppysnusnu/autoclave/blob/main/skills/skill-plugin-audit/references/schemas.md).
 
 ### GitHub Actions (SARIF 2.1.0)
 
 ```yaml
-- uses: sloppysnusnu/autoclave@v1 # or ./ for a local checkout
+- uses: sloppysnusnu/autoclave@v1.0.3 # or ./ for a local checkout
   with:
     workspace: "."
     harness: "all"
@@ -29,52 +64,62 @@ python -B skills/skill-plugin-audit/scripts/audit_tools.py lint --harness all --
     upload-sarif: "true"
 ```
 
-## Bundled Skills
+## CLI Commands
 
-- **`skill-plugin-audit`** (`skills/skill-plugin-audit/`): Inventory, token-budget, SHA-256 integrity snapshot, static lint, Python AST / JS MCP AST / shell RCE checks, SARIF 2.1.0 output, opt-in TOFU hash-pinning, and verification gate for `RED`/`GREEN` TDD evals and transcript adherence.
-- **`skill-trigger-optimizer`** (`skills/skill-trigger-optimizer/`): Tunes `OWNED` skill YAML descriptions (single or pairwise) against the full host catalog using BM25 competitor ranking, blinded train-only rewriting, paired order shuffling, drift/slop hygiene checks, a 1-shot held-out gate, and atomic apply-with-rollback.
+Subcommands that accept `--harness <csv|all>` (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, or `all`; default: `antigravity`) and optional `--workspace <dir>`: `autoclave` (`snapshot`, `pin`, `inventory`, `lint`, `verify`; not `check-adherence`) and `autoclave-optimize` (`prepare`, `apply`).
 
-## Why Autoclave?
+### `autoclave` (security & integrity audit)
 
-| Capability | Autoclave | Typical MCP/Skill Scanners |
-| --- | --- | --- |
-| Offline, zero-dep stdlib CLI | Yes | Often require API keys, packages, or cloud |
-| Multi-harness (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`) | Yes | Usually single-client |
-| Opt-in TOFU hash-pinning (`pins.json`) | Yes | Varies |
-| `SKILL.md` trigger-collision optimizer | Yes | Rare |
-| SARIF 2.1.0 + composite GitHub Action | Yes | Varies |
+- `snapshot` — SHA-256 hash audited roots (or a single target) and diff against a prior snapshot.
+- `pin` — Create or selectively update a TOFU `pins.json` lockfile for MCP schemas, configs, and assets.
+- `inventory` — Discover skills, plugins, rules, stray items, and token budget.
+- `lint` — Run stdlib static checks (`--fail-on error|warning|none`, `--sarif-out`, `--pins`, `--exclude-tests`, `--skip-external-syntax`, `--skip-security-deep`, `--skip-mcp-deep`).
+- `verify` — Run Phase 3 completeness gate and JSON schema validation.
+- `check-adherence` — Verify post-routing transcript adherence (`SKILL.md`, refs, scripts, tools).
 
-Pair Autoclave with runtime/network tools when you need them: `snyk-agent-scan` (`mcp-scan`) for live MCP traffic proxying, Cisco `mcp-scanner` for remote server scanning, and `pip-audit` for Python dependency CVEs.
+### `autoclave-optimize` (trigger-collision optimizer)
 
-## Multi-Harness Support
+Tunes `OWNED` skill YAML descriptions (single or pairwise) against the full host catalog using BM25 competitor ranking, blinded train-only rewriting, paired order shuffling, drift/slop hygiene checks, a 1-shot held-out gate, and atomic apply-with-rollback.
 
-Both skills default to `--harness antigravity`. Pass `--harness <csv|all>` (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, or `all`) and optional `--workspace <dir>` to `audit_tools.py` (`snapshot`, `pin`, `inventory`, `lint`, `verify`) and `optimizer_tools.py` (`prepare`, `apply`) to scan or optimize across harnesses with path deduplication and cross-harness collision checks.
+Subcommands: `prepare`, `check-candidate`, `render-catalog`, `score`, `verify-transcript`, `rewriter-brief`, `select`, `diff`, `apply`.
 
 ## Opt-In TOFU Hash-Pinning
 
 Pin MCP tool schemas, secret-safe server config metadata, and skill/rule/hook file hashes across sessions:
 
-```powershell
+```bash
 # Create baseline lockfile outside scanned roots (refuses lint errors unless --allow-errors)
-python -B skills/skill-plugin-audit/scripts/audit_tools.py pin --out pins.json
+autoclave pin --out pins.json
 
 # Verify during lint (no behavior change when --pins is omitted)
-python -B skills/skill-plugin-audit/scripts/audit_tools.py lint --pins pins.json
+autoclave lint --pins pins.json
 
 # Selectively re-approve a drifted or removed item (or <server>/ prefix)
-python -B skills/skill-plugin-audit/scripts/audit_tools.py pin --pins pins.json --update <selector>
+autoclave pin --pins pins.json --update <selector>
 ```
 
-## Portability
+## Scope & Limits
 
-All scripts resolve sibling paths relative to the plugin layout and use Python stdlib only. Invoke Python with `-B` to avoid writing `__pycache__` directories inside the plugin bundle. `audit_tools.py` optionally uses `node`, `bash`, or `pwsh` syntax checks when present on `PATH` (pass `--skip-external-syntax` to disable).
+- Static, offline analysis only — no live MCP traffic proxying, no remote server scanning, and no dependency CVE database.
+- Checks Python AST, JS MCP AST, shell/PowerShell syntax, JSON/frontmatter schemas, Unicode/secret/RCE markers, and cross-harness `SKILL.md` collisions.
+- Optionally invokes `node`, `bash`, or `pwsh` syntax checks when present on `PATH` (pass `--skip-external-syntax` to disable).
+- Pair Autoclave with runtime/network tools when you need them: `snyk-agent-scan` (`mcp-scan`) for live MCP traffic proxying, Cisco `mcp-scanner` for remote server scanning, and `pip-audit` for Python dependency CVEs.
 
-## Development
+## From Source / Plugin Bundle
+
+When running directly from a source checkout or an Antigravity plugin bundle (without installing via PyPI), invoke the bundled scripts with Python `-B` to avoid writing `__pycache__` directories:
+
+```bash
+python -B skills/skill-plugin-audit/scripts/audit_tools.py lint --harness all --fail-on error
+python -B skills/skill-trigger-optimizer/scripts/optimizer_tools.py prepare --help
+```
+
+From a source checkout (`tests/` is also included in the PyPI sdist; `build.ps1` is source-checkout-only):
 
 ```powershell
 # Run the test suite
 python -B -m unittest discover -s tests -p 'test_*.py'
 
-# Deploy runtime files and run agy plugin validate --strict
+# Deploy runtime files to the local Antigravity plugin folder and run agy plugin validate --strict
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```

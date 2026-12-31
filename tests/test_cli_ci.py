@@ -131,6 +131,15 @@ class TestStandaloneCliEntrypoint(unittest.TestCase):
         self.assertEqual(cm.exception.code, 0)
         self.assertIn("lint", out.getvalue())
 
+    def test_lib_cli_optimize_help(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                lib_cli.optimize_main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("prepare", out.getvalue())
+
     def test_lib_cli_lint_sarif_out(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -170,6 +179,7 @@ class TestPyprojectPackaging(unittest.TestCase):
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["scripts"]["autoclave"], "autoclave.lib.cli:main")
+        self.assertEqual(project["scripts"]["autoclave-optimize"], "autoclave.lib.cli:optimize_main")
 
         st = data["tool"]["setuptools"]
         self.assertIn("autoclave.lib", st["packages"])
