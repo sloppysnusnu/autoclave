@@ -1,0 +1,68 @@
+name: "Autoclave Lint"
+description: "Run offline, zero-dependency Autoclave static security and integrity lint on AI agent skills, plugins, rules, hooks, and MCP configs."
+
+inputs:
+  workspace:
+    description: "Workspace directory to scan for project-local harness roots."
+    required: false
+    default: "."
+  harness:
+    description: "CSV of harnesses (antigravity,claude-code,cursor,codex,gemini-cli) or 'all'."
+    required: false
+    default: "all"
+  pins:
+    description: "Optional path to a TOFU pins.json lockfile."
+    required: false
+    default: ""
+  fail-on:
+    description: "Failure threshold for exit code and status: error, warning, or none."
+    required: false
+    default: "error"
+  sarif-out:
+    description: "Output path for SARIF 2.1.0 report."
+    required: false
+    default: "autoclave.sarif"
+  upload-sarif:
+    description: "Upload the generated SARIF file to GitHub Code Scanning via github/codeql-action/upload-sarif@v3."
+    required: false
+    default: "false"
+  skip-external-syntax:
+    description: "Skip external runtime syntax checks for .js/.mjs/.sh/.ps1 scripts."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Autoclave lint
+      shell: bash
+      env:
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
+        INPUT_HARNESS: ${{ inputs.harness }}
+        INPUT_PINS: ${{ inputs.pins }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_SKIP_EXTERNAL_SYNTAX: ${{ inputs.skip-external-syntax }}
+      run: |
+        set -euo pipefail
+        args=(
+          lint
+          --workspace "$INPUT_WORKSPACE"
+          --harness "$INPUT_HARNESS"
+          --fail-on "$INPUT_FAIL_ON"
+          --sarif-out "$INPUT_SARIF_OUT"
+        )
+        if [ -n "$INPUT_PINS" ]; then
+          args+=(--pins "$INPUT_PINS")
+        fi
+        if [ "$INPUT_SKIP_EXTERNAL_SYNTAX" = "true" ]; then
+          args+=(--skip-external-syntax)
+        fi
+        PY="$(command -v python3 || command -v python)"
+        "$PY" -B "$GITHUB_ACTION_PATH/skills/skill-plugin-audit/scripts/audit_tools.py" "${args[@]}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-out) != '' }}
+      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+      with:
+        sarif_file: ${{ inputs.sarif-out }}

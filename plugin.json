@@ -1,0 +1,12 @@
+{
+  "name": "autoclave",
+  "displayName": "Autoclave",
+  "version": "1.0.0",
+  "description": "Audit installed skills, plugins, rules, hooks, and MCP configs across Antigravity, Claude Code, Cursor, Codex, and Gemini CLI, and optimize owned skill trigger descriptions against the full host catalog.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run a full audit of all installed skills, plugins, rules, hooks, and MCP configs",
+    "Audit a single skill or plugin for lint issues, bloat, and trigger collisions",
+    "Optimize an owned skill's trigger description against the full host catalog"
+  ]
+}
