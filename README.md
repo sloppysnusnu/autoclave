@@ -71,9 +71,9 @@ Subcommands that accept `--harness <csv|all>` (`antigravity`, `claude-code`, `cu
 ### `autoclave` (security & integrity audit)
 
 - `snapshot` — SHA-256 hash audited roots (or a single target) and diff against a prior snapshot.
-- `pin` — Create or selectively update a TOFU `pins.json` lockfile for MCP schemas, configs, and assets.
+- `pin` — Create or selectively update a TOFU `pins.json` lockfile for MCP schemas, configs, and assets (also accepts `--no-native`).
 - `inventory` — Discover skills, plugins, rules, stray items, and token budget.
-- `lint` — Run stdlib static checks (`--format json|text`, `--fail-on error|warning|none`, `--sarif-out`, `--pins`, `--exclude-tests`, `--skip-external-syntax`, `--skip-security-deep`, `--skip-mcp-deep`).
+- `lint` — Run stdlib static checks (`--format json|text`, `--fail-on error|warning|none`, `--sarif-out`, `--pins`, `--exclude-tests`, `--skip-external-syntax`, `--skip-security-deep`, `--skip-mcp-deep`, `--no-native`).
 - `verify` — Run Phase 3 completeness gate and JSON schema validation.
 - `check-adherence` — Verify post-routing transcript adherence (`SKILL.md`, refs, scripts, tools).
 
@@ -102,7 +102,8 @@ autoclave pin --pins pins.json --update <selector>
 
 - Static, offline analysis only — no live MCP traffic proxying, no remote server scanning, and no dependency CVE database.
 - Checks Python AST, JS MCP AST, shell/PowerShell syntax, JSON/frontmatter schemas, Unicode/secret/RCE markers, and cross-harness `SKILL.md` collisions.
-- Optionally invokes `node`, `bash`, or `pwsh` syntax checks when present on `PATH` (pass `--skip-external-syntax` to disable).
+- Optionally invokes `node`, `bash`, or `pwsh` syntax checks for `.js`/`.mjs`/`.cjs`/`.sh`/`.ps1` scripts when present on `PATH` (pass `--skip-external-syntax` to disable).
+- Optional Rust SIMD/SWAR prefilter (`lib/native_prefilter.py`): accelerates whole-file scanning when built/bundled (falls back cleanly to pure Python when absent, e.g. PyPI installs). Disable via `--no-native` or `AUTOCLAVE_NO_NATIVE=1`; select backend via `AUTOCLAVE_NATIVE_BACKEND=auto|swar|avx2` (raises `ValueError` on unknown values).
 - Pair Autoclave with runtime/network tools when you need them: `snyk-agent-scan` (`mcp-scan`) for live MCP traffic proxying, Cisco `mcp-scanner` for remote server scanning, and `pip-audit` for Python dependency CVEs.
 
 ## From Source / Plugin Bundle
@@ -122,4 +123,7 @@ python -B -m unittest discover -s tests -p 'test_*.py'
 
 # Deploy runtime files to the local Antigravity plugin folder and run agy plugin validate --strict
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+
+# Deploy without building the optional Rust native prefilter (also removes any stale deployed lib\_native\)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipNative
 ```

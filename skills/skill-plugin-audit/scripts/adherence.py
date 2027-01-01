@@ -686,6 +686,8 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
         errs.append(f"{slug}: adherence.violations must be a list of non-empty strings")
     elif is_int(req_c) and is_int(pass_c) and pass_c < req_c and len(viols) == 0:
         errs.append(f"{slug}: adherence.passed_checks ({pass_c}) < required_checks ({req_c}) requires non-empty violations")
+    elif is_int(req_c) and is_int(pass_c) and pass_c == req_c and len(viols) > 0:
+        errs.append(f"{slug}: adherence.passed_checks ({pass_c}) == required_checks ({req_c}) contradicts non-empty violations ({viols!r})")
 
     t_read = adh.get("turn_to_skill_read")
     if t_read is not None and (not is_int(t_read) or t_read < 1):
@@ -751,11 +753,26 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
             elif st_val == "FAIL" and not has_fail_signal:
                 errs.append(f"{slug}: adherence.status='FAIL' contradicts 0 violations and all checks passed")
 
+    arm_low_top = adh["arm"].strip().lower() if isinstance(adh.get("arm"), str) else ""
     if "skill_md_read" in adh:
         if not isinstance(adh["skill_md_read"], bool):
             errs.append(f"{slug}: adherence.skill_md_read must be boolean (got {adh['skill_md_read']!r})")
         elif d.get("pristine") is True and adh["skill_md_read"] is False and not skill_inline:
             errs.append(f"{slug}: pristine=true requires adherence.skill_md_read=true")
+        elif (
+            "status" not in adh
+            and (
+                (arm_low_top != "red" and adh["skill_md_read"] is False and not skill_inline)
+                or (arm_low_top == "red" and adh["skill_md_read"] is True and adh.get("contaminated") is not False)
+            )
+            and (
+                (isinstance(viols, list) and len(viols) == 0)
+                or (is_int(req_c) and is_int(pass_c) and pass_c == req_c)
+            )
+        ):
+            errs.append(
+                f"{slug}: adherence arm='{arm_low_top or 'default'}' with skill_md_read={adh['skill_md_read']!r} contradicts passed_checks/violations"
+            )
     elif d.get("pristine") is True and not skill_inline:
         errs.append(f"{slug}: pristine=true requires adherence.skill_md_read=true")
 
@@ -787,6 +804,13 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
                 errs.append(f"{slug}: adherence.contaminated_paths entries must be non-empty strings")
             if d.get("pristine") is True and len(c_paths_only) > 0:
                 errs.append(f"{slug}: pristine=true contradicts non-empty contaminated_paths ({len(c_paths_only)} item(s))")
+            elif len(c_paths_only) > 0 and (
+                (isinstance(viols, list) and len(viols) == 0)
+                or (is_int(req_c) and is_int(pass_c) and pass_c == req_c)
+            ):
+                errs.append(
+                    f"{slug}: adherence non-empty contaminated_paths ({len(c_paths_only)} item(s)) contradicts passed_checks/violations"
+                )
 
     if d.get("pristine") is True and isinstance(viols, list) and len(viols) > 0:
         errs.append(f"{slug}: pristine=true requires adherence.violations=[] (got {len(viols)} violation(s))")

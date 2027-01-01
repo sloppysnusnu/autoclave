@@ -27,7 +27,7 @@ inputs:
     required: false
     default: "false"
   skip-external-syntax:
-    description: "Skip external runtime syntax checks for .js/.mjs/.sh/.ps1 scripts."
+    description: "Skip external runtime syntax checks for .js/.mjs/.cjs/.sh/.ps1 scripts."
     required: false
     default: "false"
 

@@ -1339,6 +1339,39 @@ class TestRegressions(unittest.TestCase):
             inv, _ = inventory.scan_inventory(Path(r"C:\nonexistent_home_xyz"), [], workspace=Path(r"C:\nonexistent_ws"))
             self.assertTrue(inv["workspace"])
 
+    def test_get_os_name_and_scoped_inventory_parity(self) -> None:
+        os_name = constants.get_os_name()
+        if sys.platform == "win32":
+            self.assertEqual(os_name, "Windows")
+        elif sys.platform == "darwin":
+            self.assertEqual(os_name, "Darwin")
+        elif sys.platform.startswith("linux"):
+            self.assertEqual(os_name, "Linux")
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            p1 = home / ".gemini" / "config" / "plugins" / "alpha" / "skills" / "s1"
+            p2 = home / ".gemini" / "config" / "plugins" / "beta" / "skills" / "s2"
+            p1.mkdir(parents=True)
+            p2.mkdir(parents=True)
+            (p1.parents[1] / "plugin.json").write_text('{"name":"alpha","version":"1.0.0"}', encoding="utf-8")
+            (p2.parents[1] / "plugin.json").write_text('{"name":"beta","version":"1.0.0"}', encoding="utf-8")
+            (p1 / "SKILL.md").write_text("---\nname: s1\ndescription: Use when alpha.\n---\nBody\n", encoding="utf-8")
+            (p2 / "SKILL.md").write_text("---\nname: s2\ndescription: Use when beta.\n---\nBody\n", encoding="utf-8")
+
+            full_inv, full_budget = inventory.scan_inventory(home, [])
+            scoped_inv, scoped_budget = inventory.scan_inventory(
+                home, [], include_budget=False, target_plugin="alpha"
+            )
+            self.assertTrue(full_budget)
+            self.assertEqual(scoped_budget, [])
+            self.assertEqual(len(scoped_inv["plugins"]), 1)
+            self.assertEqual(scoped_inv["plugins"][0]["name"], "alpha")
+            self.assertEqual(
+                inventory.resolve_target(full_inv, "plugin:alpha"),
+                inventory.resolve_target(scoped_inv, "plugin:alpha"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

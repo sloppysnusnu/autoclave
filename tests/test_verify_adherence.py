@@ -2321,6 +2321,98 @@ class TestRegressions(unittest.TestCase):
                 self.assertTrue(verify._finding_targets_skill(tgt, "s2", None, skill_dir=s2, sibling_dirs=[s1]), tgt)
             self.assertTrue(verify._finding_targets_skill("skill:s1:a:b", "s1", "alpha", skill_dir=s1, plugin_dir=root.parent, sibling_dirs=[s2]))
 
+    def test_validate_adherence_block_rejects_full_pass_with_violations_without_status(self) -> None:
+        errs = adherence._validate_adherence_block(
+            "alpha",
+            {
+                "pristine": False,
+                "adherence": {
+                    "required_checks": 1,
+                    "passed_checks": 1,
+                    "adherence_score": 1.0,
+                    "violations": ["SKILL_NOT_READ"],
+                    "references_read": [],
+                    "scripts_invoked": [],
+                },
+            },
+            {"references_used": False, "scripts_used": False},
+        )
+        self.assertTrue(errs, "expected contradiction error when passed_checks == required_checks and violations non-empty")
+
+    def test_validate_adherence_block_rejects_contaminated_paths_and_green_unread_without_status(self) -> None:
+        errs_contam = adherence._validate_adherence_block(
+            "s",
+            {
+                "pristine": False,
+                "adherence": {
+                    "required_checks": 1,
+                    "passed_checks": 1,
+                    "adherence_score": 1.0,
+                    "violations": [],
+                    "references_read": [],
+                    "scripts_invoked": [],
+                    "contaminated_paths": ["C:/x/.agents/skills/s/SKILL.md"],
+                },
+            },
+            {"references_used": False, "scripts_used": False},
+        )
+        self.assertTrue(errs_contam, "expected error for non-empty contaminated_paths with violations=[]")
+
+        errs_unread = adherence._validate_adherence_block(
+            "s",
+            {
+                "pristine": False,
+                "adherence": {
+                    "required_checks": 1,
+                    "passed_checks": 1,
+                    "adherence_score": 1.0,
+                    "violations": [],
+                    "references_read": [],
+                    "scripts_invoked": [],
+                    "arm": "green",
+                    "skill_md_read": False,
+                    "skill_inline": False,
+                },
+            },
+            {"references_used": False, "scripts_used": False},
+        )
+        self.assertTrue(errs_unread, "expected error for green arm skill_md_read=False with violations=[]")
+
+        errs_omitted_arm = adherence._validate_adherence_block(
+            "s",
+            {
+                "pristine": False,
+                "adherence": {
+                    "skill_md_read": False,
+                    "required_checks": 1,
+                    "passed_checks": 1,
+                    "violations": [],
+                    "references_read": [],
+                    "scripts_invoked": [],
+                },
+            },
+            {"references_used": False, "scripts_used": False},
+        )
+        self.assertTrue(errs_omitted_arm, "expected error for omitted arm skill_md_read=False with violations=[]")
+
+        errs_red_read = adherence._validate_adherence_block(
+            "s",
+            {
+                "pristine": False,
+                "adherence": {
+                    "arm": "red",
+                    "skill_md_read": True,
+                    "required_checks": 1,
+                    "passed_checks": 1,
+                    "violations": [],
+                    "references_read": [],
+                    "scripts_invoked": [],
+                },
+            },
+            {"references_used": False, "scripts_used": False},
+        )
+        self.assertTrue(errs_red_read, "expected error for red arm skill_md_read=True without contaminated=False")
+
 
 if __name__ == "__main__":
     unittest.main()

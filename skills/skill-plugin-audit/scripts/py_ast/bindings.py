@@ -67,8 +67,12 @@ def _snapshot_dict_value_node(state: _ScopeState, val_node: ast.AST, _depth: int
         if res.sym is not None and res.sym[0] != "__globals__":
             return _BoundSym(res.sym)
         if res.mod:
+            if res.ambig_mod and res.mod == "yaml":
+                return val_node
             return _BoundSym(("__mod__", res.mod))
         if res.container:
+            if res.ambig_mod and res.container == "yaml":
+                return val_node
             return _BoundSym(("__mod__", res.container))
     if isinstance(v, ast.Name) and v.id in state.consts:
         c_vals = state.consts[v.id]
@@ -278,13 +282,21 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
     return new_const, new_dict, new_sym, new_mod
 
 
-def _apply_name_binding(state: _ScopeState, tgt_id: str, binding: _Binding) -> None:
+def _apply_name_binding(
+    state: _ScopeState,
+    tgt_id: str,
+    binding: _Binding,
+    *,
+    ambig_mod: bool = False,
+) -> None:
     new_const, new_dict, new_sym, new_mod = binding
     state.consts.pop(tgt_id, None)
     state.dicts.pop(tgt_id, None)
     state.syms.pop(tgt_id, None)
     state.mods.pop(tgt_id, None)
     state.ambiguous_mods.discard(tgt_id)
+    if ambig_mod and new_mod == "yaml":
+        state.ambiguous_mods.add(tgt_id)
     if new_const is not None:
         state.consts[tgt_id] = new_const[-16:]
     if new_dict is not None:
@@ -364,7 +376,10 @@ def _assign_single(
     val_node: ast.AST,
     *,
     rhs_state: _ScopeState | None = None,
+    _depth: int = 0,
 ) -> None:
+    if _depth > 32:
+        return
     val_state = rhs_state if rhs_state is not None else state
     while isinstance(val_node, ast.NamedExpr):
         val_node = val_node.value
@@ -377,14 +392,15 @@ def _assign_single(
     ):
         unpack_rhs_state = rhs_state if rhs_state is not None else state.copy()
         for st, sv in zip(tgt.elts, val_node.elts):
-            _assign_single(state, st, sv, rhs_state=unpack_rhs_state)
+            _assign_single(state, st, sv, rhs_state=unpack_rhs_state, _depth=_depth + 1)
         return
     if isinstance(tgt, (ast.Tuple, ast.List)):
         for nm in _iter_target_names(tgt):
             _apply_name_binding(state, nm, (None, None, None, None))
         return
     if isinstance(tgt, ast.Name):
-        _apply_name_binding(state, tgt.id, _compute_name_binding(val_state, tgt.id, val_node))
+        is_ambig = _resolve_expr(val_state, val_node).ambig_mod
+        _apply_name_binding(state, tgt.id, _compute_name_binding(val_state, tgt.id, val_node), ambig_mod=is_ambig)
     elif isinstance(tgt, ast.Subscript):
         if isinstance(tgt.value, ast.Name) and tgt.value.id in state.dicts:
             k_cands = _eval_str_exprs(state, tgt.slice)

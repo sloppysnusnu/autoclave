@@ -495,7 +495,7 @@ def _resolve_pin_roots(args: argparse.Namespace, harnesses: tuple[str, ...]) -> 
     workspace = Path(args.workspace).expanduser() if getattr(args, "workspace", None) else None
     target_arg = getattr(args, "target", None)
     if target_arg is not None and target_arg.strip().lower() != "machine":
-        inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace)
+        inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace, include_budget=False)
         resolved = resolve_target(inv, target_arg)
         root_path: Path = resolved["root_path"]
         follow_root_links = False
@@ -573,6 +573,7 @@ def cmd_pin(args: argparse.Namespace) -> int:
             skip_security_deep=False,
             skip_mcp_deep=False,
             exclude_tests=bool(getattr(args, "exclude_tests", False)),
+            no_native=bool(getattr(args, "no_native", False)),
             home=getattr(args, "home", None),
             harness=getattr(args, "harness", "antigravity"),
             workspace=getattr(args, "workspace", None),

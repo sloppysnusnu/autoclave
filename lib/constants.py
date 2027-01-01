@@ -14,6 +14,19 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+
+def get_os_name() -> str:
+    """Fast OS name matching platform.system() without triggering Windows WMI queries."""
+    p = sys.platform
+    if p == "win32":
+        return "Windows"
+    if p == "darwin":
+        return "Darwin"
+    if p.startswith("linux"):
+        return "Linux"
+    return os.name
+
+
 SKIP_DIRS = {"node_modules", ".git", "__pycache__"}
 SKILL_COMPANION_DIRS = {"references", "scripts", "examples", "resources", "assets"}
 

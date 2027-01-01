@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1435,6 +1436,234 @@ class TestRegressions(unittest.TestCase):
         t1 = time.perf_counter()
         runner_checks._deobf_shell_flag_token("-c" + '""' * 8000 + "ommand")
         self.assertLess((time.perf_counter() - t1) * 1000.0, 250.0)
+
+    def test_adversarial_timing_mcp_comments_binds_and_json(self) -> None:
+        import json as _json
+        import time
+
+        # 1. 4,000 repeated wildcard binds (formerly O(N^2) via cleaned.count("\n", 0, pos))
+        py_binds = 'app.run(host="0.0.0.0")\n' * 4000  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        cleaned_py = lint_mcp._strip_single_line_comments(py_binds, ".py")
+        t0 = time.perf_counter()
+        hits_py = lint_mcp._find_mcp_code_wildcard_and_origin_issues(py_binds, ".py", cleaned=cleaned_py)
+        dt_binds_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(hits_py), 4000)
+        self.assertEqual(hits_py[-1][2], 4000)
+        self.assertLess(dt_binds_ms, 50.0, f"4,000 wildcard binds took {dt_binds_ms:.1f}ms")
+
+        # 2. 4,000 comments + unclosed quotes / triple quotes / regexes
+        py_adv = ("# comment line\n" * 4000) + '"""' + ("a" * 20000)
+        t1 = time.perf_counter()
+        lint_mcp._strip_single_line_comments(py_adv, ".py")
+        dt_py_strip_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertLess(dt_py_strip_ms, 50.0, f"Python comment strip took {dt_py_strip_ms:.1f}ms")
+
+        js_adv = ("// comment line\n" * 4000) + "const x = " + ("/ " * 2000) + "\n`unclosed" + ("b" * 10000)
+        t2 = time.perf_counter()
+        lint_mcp._strip_single_line_comments(js_adv, ".js")
+        dt_js_strip_ms = (time.perf_counter() - t2) * 1000.0
+        self.assertLess(dt_js_strip_ms, 50.0, f"JS comment strip took {dt_js_strip_ms:.1f}ms")
+
+        # 3. 4,000 repeated JSON wildcard bind entries
+        servers = {f"s{i}": {"command": "srv", "args": ["--host=0.0.0.0"]} for i in range(4000)}
+        obj = {"mcpServers": servers}
+        raw_json = _json.dumps(obj, indent=2)
+        t3 = time.perf_counter()
+        json_hits = lint_mcp._find_mcp_json_wildcard_bind(obj, raw_json)
+        dt_json_ms = (time.perf_counter() - t3) * 1000.0
+        self.assertEqual(len(json_hits), 4000)
+        self.assertLess(dt_json_ms, 50.0, f"4,000 JSON wildcard binds took {dt_json_ms:.1f}ms")
+
+    def test_cross_path_parity_prestripped_js_ast_and_batched_syntax(self) -> None:
+        import shutil
+        import tempfile
+
+        # 1. Pre-stripped vs direct helper parity
+        py_src = (
+            "# host='0.0.0.0'\n"  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "from mcp.server.stdio import stdio_server\n"
+            "from http.server import HTTPServer\n"
+            "HTTPServer(('0.0.0.0', 8080), Handler).serve_forever()\n"  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "html = '<script>const x = {user};</script>'\n"
+        )
+        cleaned = lint_mcp._strip_single_line_comments(py_src, ".py")
+        offsets = lint_mcp._build_line_offsets(cleaned)
+        self.assertEqual(
+            lint_mcp._find_mcp_code_wildcard_and_origin_issues(py_src, ".py"),
+            lint_mcp._find_mcp_code_wildcard_and_origin_issues(py_src, ".py", cleaned=cleaned, line_offsets=offsets),
+        )
+        self.assertEqual(
+            lint_mcp._find_mcp_app_unsafe_html(py_src, ".py"),
+            lint_mcp._find_mcp_app_unsafe_html(py_src, ".py", cleaned=cleaned, line_offsets=offsets),
+        )
+        self.assertEqual(
+            lint_mcp._find_mcp_stdio_no_clean_shutdown(py_src, ".py"),
+            lint_mcp._find_mcp_stdio_no_clean_shutdown(py_src, ".py", cleaned=cleaned, line_offsets=offsets),
+        )
+
+        # 2. JS AST vs regex fallback parity (when node is present)
+        js_src = (
+            "const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');\n"
+            "const http = require('http');\n"
+            "const srv = http.createServer((req, res) => res.end('ok'));\n"
+            "srv.listen(8080, '0.0.0.0');\n"  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        )
+        regex_hits = lint_mcp._find_mcp_js_ast_issues(js_src, ".js", skip_external_syntax=True)
+        if shutil.which("node"):
+            ast_hits = lint_mcp._find_mcp_js_ast_issues(js_src, ".js", skip_external_syntax=False)
+            self.assertEqual(
+                {(sev, code, line) for sev, code, _, line in ast_hits},
+                {(sev, code, line) for sev, code, _, line in regex_hits},
+            )
+
+        # 3. Batched vs single-file external syntax + JS AST parity
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            js_ok = root / "ok.js"
+            js_bad = root / "bad.js"
+            ps_ok = root / "ok.ps1"
+            ps_bad = root / "bad.ps1"
+            js_ok.write_text(js_src, encoding="utf-8")
+            js_bad.write_text("const broken = (\n", encoding="utf-8")
+            ps_ok.write_text("Write-Output 'ok'\n", encoding="utf-8")
+            ps_bad.write_text("function Broken { if ($true) {\n", encoding="utf-8")
+
+            single_findings: list[dict] = []
+            single_skipped: list[dict] = []
+            for fp in (js_ok, js_bad, ps_ok, ps_bad):
+                lint._lint_file(fp, single_findings, set(), skipped_syntax=single_skipped)
+
+            batched_findings: list[dict] = []
+            batched_skipped: list[dict] = []
+            batch = lint._ExternalLintBatch()
+            for fp in (js_ok, js_bad, ps_ok, ps_bad):
+                lint._lint_file(fp, batched_findings, set(), skipped_syntax=batched_skipped, batch=batch)
+            batch.flush(batched_findings, batched_skipped)
+
+            sig = lambda items: sorted(
+                (f["severity"], f["code"], f["path"], f.get("line")) for f in items
+            )
+            self.assertEqual(sig(batched_findings), sig(single_findings))
+            self.assertEqual(
+                sorted((s["path"], s["ext"]) for s in batched_skipped),
+                sorted((s["path"], s["ext"]) for s in single_skipped),
+            )
+
+    def test_cjs_syntax_error_reported_single_and_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "bad.cjs"
+            fp.write_text("function broken( { return 1;\n", encoding="utf-8")
+            single_findings: list[dict] = []
+            single_skipped: list[dict] = []
+            lint._lint_file(fp, single_findings, set(), skipped_syntax=single_skipped)
+            if not single_skipped:
+                self.assertTrue(any(f["code"] == "JS_SYNTAX_ERROR" for f in single_findings), single_findings)
+            batched_findings: list[dict] = []
+            batched_skipped: list[dict] = []
+            batch = lint._ExternalLintBatch()
+            lint._lint_file(fp, batched_findings, set(), skipped_syntax=batched_skipped, batch=batch)
+            batch.flush(batched_findings, batched_skipped)
+            if not batched_skipped:
+                self.assertTrue(any(f["code"] == "JS_SYNTAX_ERROR" for f in batched_findings), batched_findings)
+
+    def test_json_escaped_slash_secret_not_duplicated_with_unrelated_unicode_escape(self) -> None:
+        tok = "ghp_" + ("AbCd1234" * 4)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "cfg.json"
+            fp.write_text(f'{{\n  "msg": "a\\/b {tok}",\n  "note": "\\u0041"\n}}\n', encoding="utf-8")
+            findings: list[dict] = []
+            lint._lint_file(fp, findings, set())
+            sec = [f for f in findings if f["code"] == "INLINE_SECRET"]
+            self.assertEqual(len(sec), 1, sec)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 stdin encoding check")
+    def test_ps1_batch_handles_non_ascii_path_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp1 = Path(td) / "café_ok.ps1"
+            fp2 = Path(td) / "ascii_ok.ps1"
+            fp1.write_text("Write-Output 'ok'\n", encoding="utf-8")
+            fp2.write_text("Write-Output 'ok'\n", encoding="utf-8")
+            batch = lint._ExternalLintBatch()
+            findings: list[dict] = []
+            skipped: list[dict] = []
+            batch.add_ps1(fp1, {})
+            batch.add_ps1(fp2, {})
+            with mock.patch.object(lint, "_check_external_script_syntax", side_effect=AssertionError("must not fall back")):
+                batch.flush(findings, skipped)
+            self.assertEqual(findings, [])
+
+    def test_check_mcp_url_string_flags_empty_authority_schemes(self) -> None:
+        for bad in ("http:", "http:/", "ws:", "ws:/", "ftp:", "ftp:/"):
+            res = lint_mcp._check_mcp_url_string("url", bad)
+            self.assertIsNotNone(res, bad)
+            self.assertEqual(res[0], "ERROR", (bad, res))
+
+    def test_unsafe_html_nested_dynamic_interp_scales_linearly(self) -> None:
+        import time
+        n = 400
+        tpl = '<script>`' + ('${' * n) + 'x' + ('.replace(/</g,"&lt;")}' * n) + '`</script>'
+        t0 = time.perf_counter()
+        lint_mcp._find_mcp_app_unsafe_html(tpl, ".js")
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 250.0)
+
+        js_n = '<script>`' + ('JSON.stringify(' * n) + 'x' + (').replace(/</g,"&lt;")' * n) + '`</script>'
+        t1 = time.perf_counter()
+        lint_mcp._find_mcp_app_unsafe_html(js_n, ".js")
+        self.assertLess((time.perf_counter() - t1) * 1000.0, 250.0)
+
+    def test_js_mcp_ast_lone_surrogate_does_not_kill_batch(self) -> None:
+        items = [
+            {"id": 0, "path": "bad.js", "ext": ".js", "text": "const x = '\ud800';", "check_syntax": False, "run_ast": True},
+            {"id": 1, "path": "eval.js", "ext": ".js", "text": "eval('1');", "check_syntax": False, "run_ast": True},
+        ]
+        res = lint_mcp._run_js_mcp_ast_batch(items)
+        self.assertIsNotNone(res)
+        self.assertIn(1, res)
+        parsed = lint_mcp._parse_js_ast_raw_findings(res[1].get("findings"))
+        self.assertTrue(parsed, res[1])
+        # Single-file call must not raise UnicodeEncodeError or emit traceback.
+        self.assertEqual(lint_mcp._run_js_mcp_ast("const x = '\ud800';", ".js"), [])
+
+    def test_flush_js_batch_failure_does_not_amplify_per_file_node_spawns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp1 = Path(td) / "a.js"
+            fp2 = Path(td) / "b.js"
+            fp1.write_text("eval('1');\n", encoding="utf-8")
+            fp2.write_text("eval('2');\n", encoding="utf-8")
+            batch = lint._ExternalLintBatch()
+            batch.add_js(fp1, ".js", "eval('1');\n", True, True, {})
+            batch.add_js(fp2, ".js", "eval('2');\n", True, True, {})
+            findings: list[dict] = []
+            skipped: list[dict] = []
+            with mock.patch.object(lint, "_find_syntax_runtime", return_value=("node", "node")), \
+                 mock.patch.object(lint, "_run_js_mcp_ast_batch", return_value=None), \
+                 mock.patch.object(lint, "_check_external_script_syntax") as m_syn, \
+                 mock.patch.object(lint, "_find_mcp_js_ast_issues", return_value=[]) as m_ast:
+                batch.flush(findings, skipped)
+                self.assertEqual(m_syn.call_count, 0)
+                self.assertEqual(len(skipped), 2, skipped)
+                self.assertTrue(all(call.kwargs.get("skip_external_syntax") is True for call in m_ast.call_args_list))
+
+    def test_unsafe_html_escaped_interp_inside_quotes_not_false_positive(self) -> None:
+        code = '<script>const a = "${JSON.stringify(x).replace(/</g, \'&lt;\')}";</script>'
+        self.assertEqual(lint_mcp._find_mcp_app_unsafe_html(code, ".js"), [])
+
+    def test_js_regex_lit_re_no_catastrophic_backtracking(self) -> None:
+        import time
+        for sample in ("/" + "a" * 30, "/[" + "a" * 30):
+            t0 = time.perf_counter()
+            self.assertIsNone(lint_mcp._JS_REGEX_LIT_RE.match(sample, 0))
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0, sample)
+        # Unclosed regex rescans in _build_stmt_dyn_escape_index & _find_mcp_app_unsafe_html must stay linear.
+        t1 = time.perf_counter()
+        lint_mcp._find_mcp_app_unsafe_html("<script>${x}" + "(/[" * 1600 + "</script>", ".js")
+        self.assertLess((time.perf_counter() - t1) * 1000.0, 250.0)
+
+        # Deeply nested escaped template literals must not spend O(n^2) slicing inner_expr.
+        nested_tpl = "<script>" + "${`" * 2000 + "x" + "`.replace(/</g, '\\\\u003c')}" * 2000 + "</script>"
+        t2 = time.perf_counter()
+        lint_mcp._find_mcp_app_unsafe_html(nested_tpl, ".js")
+        self.assertLess((time.perf_counter() - t2) * 1000.0, 500.0)
 
 
 if __name__ == "__main__":

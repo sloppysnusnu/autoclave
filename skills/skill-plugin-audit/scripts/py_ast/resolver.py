@@ -14,6 +14,7 @@ from .rules import (
     _DANGER_ATTRS,
     _DANGER_MODS,
     _KNOWN_MOD_NAMES,
+    _PY_SAFE_YAML_LOADERS,
 )
 from .state import (
     _BoundSym,
@@ -43,6 +44,7 @@ class _ExprResult:
     mod: str = ""
     container: str = ""
     bare: str | None = None
+    ambig_mod: bool = False
 
     def is_nonempty(self) -> bool:
         return bool(self.sym or self.mod or self.container or self.bare)
@@ -79,15 +81,61 @@ def _is_priority_result(res: _ExprResult) -> bool:
     return False
 
 
+def _is_safe_yaml_loader_result(res: _ExprResult) -> bool:
+    return (
+        not res.ambig_mod
+        and res.sym is not None
+        and res.sym[0] == "yaml"
+        and res.sym[1] in _PY_SAFE_YAML_LOADERS
+    )
+
+
 def _pick_best_result(results: list[_ExprResult]) -> _ExprResult:
     best = _ExprResult()
+    any_ambig = False
     for r in results:
+        if r.ambig_mod:
+            any_ambig = True
         if _is_priority_result(r):
+            if r.mod == "yaml" and (
+                any_ambig or any(x.mod != "yaml" or x.ambig_mod for x in results)
+            ):
+                return _ExprResult(
+                    sym=r.sym,
+                    mod=r.mod,
+                    container=r.container,
+                    bare=r.bare,
+                    ambig_mod=True,
+                )
             return r
         if not best.is_nonempty() and r.is_nonempty():
             best = r
         elif best.sym is not None and best.sym[0] == "__globals__" and r.is_resolved():
             best = r
+    # Safe YAML loaders use must-safe (intersection) semantics: only keep if EVERY branch is safe.
+    if (
+        best.sym is not None
+        and best.sym[0] == "yaml"
+        and best.sym[1] in _PY_SAFE_YAML_LOADERS
+        and not all(_is_safe_yaml_loader_result(r) for r in results)
+    ):
+        return _ExprResult(ambig_mod=any_ambig)
+    if best.mod == "yaml" and any(r.mod != "yaml" or r.ambig_mod for r in results):
+        return _ExprResult(
+            sym=best.sym,
+            mod=best.mod,
+            container=best.container,
+            bare=best.bare,
+            ambig_mod=True,
+        )
+    if any_ambig and not best.ambig_mod:
+        return _ExprResult(
+            sym=best.sym,
+            mod=best.mod,
+            container=best.container,
+            bare=best.bare,
+            ambig_mod=True,
+        )
     return best
 
 
@@ -363,7 +411,13 @@ def _resolve_expr_inner(
             mod = _norm_mod(name)
             if mod == "builtins":
                 container = "builtins"
-        return _ExprResult(sym=sym, mod=mod, container=container, bare=bare)
+        return _ExprResult(
+            sym=sym,
+            mod=mod,
+            container=container,
+            bare=bare,
+            ambig_mod=(name in state.ambiguous_mods),
+        )
 
     if isinstance(node, ast.Attribute):
         if node.attr == "__globals__":
@@ -375,7 +429,16 @@ def _resolve_expr_inner(
         if not recv_mod:
             return _ExprResult()
         if node.attr == "__dict__":
-            return _ExprResult(container=recv_mod)
+            return _ExprResult(container=recv_mod, ambig_mod=recv.ambig_mod)
+        if (
+            recv_mod == "yaml"
+            and node.attr in _PY_SAFE_YAML_LOADERS
+            and (
+                recv.ambig_mod
+                or (isinstance(node.value, ast.Name) and node.value.id in state.ambiguous_mods)
+            )
+        ):
+            return _ExprResult()
         return _promote_sym((recv_mod, node.attr))
 
     if isinstance(node, ast.Subscript):
@@ -475,10 +538,17 @@ def _resolve_expr_inner(
                 obj_res = _resolve_expr(state, node.args[0], _depth + 1, _budget, _memo)
                 mod_name = _resolve_implicit_mod(state, node.args[0], obj_res)
                 if mod_name:
+                    recv_ambig = mod_name == "yaml" and (
+                        obj_res.ambig_mod
+                        or (isinstance(node.args[0], ast.Name) and node.args[0].id in state.ambiguous_mods)
+                    )
                     cands.extend(
-                        _ExprResult(container=mod_name) if an == "__dict__" else _promote_sym((mod_name, an))
+                        _ExprResult(container=mod_name, ambig_mod=obj_res.ambig_mod)
+                        if an == "__dict__"
+                        else _promote_sym((mod_name, an))
                         for an in attr_names
                         if an not in ("__globals__", "__builtins__")
+                        and not (recv_ambig and an in _PY_SAFE_YAML_LOADERS)
                     )
                 if cands:
                     primary = _pick_best_result(cands)

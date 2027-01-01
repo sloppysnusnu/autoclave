@@ -399,6 +399,102 @@ class TestJsMcpAstFallbackAndDedupe(unittest.TestCase):
             [],
         )
 
+    def test_pass1_optional_chaining_parity(self) -> None:
+        # server?.listen?.(3000) must be detected for stdio clean-shutdown check.
+        fn_case = (
+            'import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";\n'
+            "const transport = new StdioServerTransport();\n"
+            "server?.listen?.(3000);\n"
+        )
+        hits_fn = lint_mcp._run_js_mcp_ast(fn_case, ".js")
+        self.assertTrue(any(c == "MCP_STDIO_NO_CLEAN_SHUTDOWN" for _, c, _, _ in hits_fn), hits_fn)
+
+        # process?.stdin?.on("end", ...) counts as teardown.
+        ok_stdin = (
+            'import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";\n'
+            "const transport = new StdioServerTransport();\n"
+            'process?.stdin?.on?.("end", () => {});\n'
+            "server.listen(3000);\n"
+        )
+        self.assertEqual(lint_mcp._run_js_mcp_ast(ok_stdin, ".js"), [])
+
+        # req.headers?.origin / req.headers?.get("origin") count as origin guards.
+        for guard in ('req.headers?.origin', 'req.headers?.get("origin")', 'req.headers?.["host"]'):
+            code = f'import http from "node:http";\nconst s = http.createServer((req, res) => {{ if (!{guard}) return; }});\ns.listen(3000, "127.0.0.1");\n'
+            self.assertEqual(lint_mcp._run_js_mcp_ast(code, ".js"), [], guard)
+
+    def test_js_mcp_ast_adversarial_linear_scaling(self) -> None:
+        import time
+        n = 4000
+        cases = [
+            "foo(" + "((eval)())," * n + "1)",
+            "(" * n + "x" + ")" * n,
+            "const a = {\n" * n,
+            "allowedOrigins = [" * n + "]" * n,
+        ]
+        for idx, src in enumerate(cases):
+            t0 = time.perf_counter()
+            res = lint_mcp._run_js_mcp_ast(src, ".js")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsNotNone(res, f"case {idx} timed out or failed")
+            self.assertLess(elapsed_ms, 1000.0, f"case {idx} took {elapsed_ms:.1f}ms")
+
+    def test_indirect_eval_enclosing_paren_semantics(self) -> None:
+        for code in (
+            "if (foo()) (0, eval)(userInput);",
+            "(a(), eval)(userInput);",
+            "(0, (a(), eval))(userInput);",
+        ):
+            hits = lint_mcp._run_js_mcp_ast(code, ".mjs")
+            self.assertTrue(any(c == "MCP_SHELL_EXEC_FROM_ARGS" for _, c, _, _ in hits), f"{code} -> {hits}")
+        # Passing eval as an uncalled argument must NOT false-positive.
+        self.assertEqual(lint_mcp._run_js_mcp_ast("foo(eval)(userInput);", ".mjs"), [])
+
+    def test_tokenize_unclosed_regex_scales_linearly(self) -> None:
+        import time
+        src = "( /[" * 8000
+        t0 = time.perf_counter()
+        res = lint_mcp._run_js_mcp_ast(src, ".js")
+        self.assertIsNotNone(res)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 1000.0)
+
+    def test_neon_dos_and_same_line_origin_bind_dedupe(self) -> None:
+        import time
+        dos_cases = (
+            'const s = "' + r'\u{' * 200000 + 'z}";\n',
+            'import { spawn } from "child_process";\n' + 'spawn(1,' * 8000 + '0' + ')' * 8000 + ';\n',
+            's.listen(' * 8000 + '0' + ')' * 8000 + ';\n',
+            'const a = ' * 8000 + '1;\n',
+            'const a: ' * 8000 + 'number;\n',
+        )
+        for idx, src in enumerate(dos_cases):
+            t0 = time.perf_counter()
+            res = lint_mcp._run_js_mcp_ast(src, ".ts" if idx == 4 else ".js")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsNotNone(res, f"case {idx} timed out")
+            self.assertLess(elapsed_ms, 1500.0, f"case {idx} took {elapsed_ms:.1f}ms")
+
+        # Same-line wildcard bind ERROR + missing Origin/Host WARNING must both be emitted.
+        both = lint_mcp._run_js_mcp_ast('http.createServer((req, res) => res.end()).listen(3000, "0.0.0.0");', ".js")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        sevs = {sev for sev, code, _, _ in both if code == "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN"}
+        self.assertEqual(sevs, {"ERROR", "WARNING"}, both)
+
+        # TS `as const` must NOT terminate comma-separated declarators.
+        as_const_exec = lint_mcp._run_js_mcp_ast(
+            'const mode = "prod" as const, { exec } = require("child_process");\nexec(cmd);\n', ".ts"
+        )
+        self.assertTrue(any(c == "MCP_SHELL_EXEC_FROM_ARGS" for _, c, _, _ in as_const_exec), as_const_exec)
+
+        # Unmatched `<` in TS annotations and deeply nested eval ancestor chains must stay fast.
+        for label, src, ext in (
+            ("ts_angle", " ".join(["const a: <" for _ in range(12000)]), ".ts"),
+            ("eval_chain", "(" * 6000 + ",".join(["(eval)(x)" for _ in range(6000)]) + ")" * 6000, ".js"),
+        ):
+            t0 = time.perf_counter()
+            res = lint_mcp._run_js_mcp_ast(src, ext)
+            self.assertIsNotNone(res, label)
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 2000.0, label)
+
 
 if __name__ == "__main__":
     unittest.main()

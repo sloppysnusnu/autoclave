@@ -60,7 +60,7 @@ def _is_win_closing_bs_quote(
     if bs_idx + 1 >= n or s[bs_idx + 1] != '"':
         return False
     after = s[bs_idx + 2] if bs_idx + 2 < n else ""
-    if after and after not in (" ", "\t", ";", "|", "&", ")", "}"):
+    if after and after not in (" ", "\t", ";", "|", "&", ")", "}", ">", "<"):
         return False
     if has_drive_bs is True:
         return True
@@ -316,16 +316,27 @@ def _strip_attached_redir(tok: str) -> str:
     if ">" not in tok and "<" not in tok:
         return tok
     in_q: str | None = None
+    q_start = 0
+    q_has_drive = False
+    last_dq = tok.rfind('"')
     i = 0
     n = len(tok)
     while i < n:
         ch = tok[i]
         if in_q == '"':
+            if not q_has_drive and ch == ":" and i + 1 < n and tok[i + 1] == "\\":
+                q_has_drive = True
             if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(tok, i, q_start, has_drive_bs=q_has_drive, last_q=last_dq):
+                    in_q = None
+                    q_has_drive = False
+                    i += 2
+                    continue
                 i += 2
                 continue
             if ch == '"':
                 in_q = None
+                q_has_drive = False
         elif in_q == "$'":
             if ch == "\\" and i + 1 < n:
                 i += 2
@@ -341,6 +352,8 @@ def _strip_attached_redir(tok: str) -> str:
                 continue
             if ch in ('"', "'"):
                 in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(tok, i)) else ch
+                q_start = i
+                q_has_drive = False
             elif ch in (">", "<") or (ch == "&" and i + 1 < n and tok[i + 1] == ">"):
                 return tok[:i]
         i += 1

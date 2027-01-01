@@ -10,3 +10,11 @@ build/
 dist/
 *.egg-info/
 *.sarif
+lib/_native/
+native/target/
+*.dll
+*.so
+*.dylib
+*.pdb
+*.lib
+*.exp

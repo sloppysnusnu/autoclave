@@ -75,6 +75,7 @@ from shell_lexer import (
     _extract_eval_attached,
     _extract_shell_exec_payload,
     _find_matching_group_end,
+    _is_win_closing_bs_quote,
     _is_wrapper_positional_arg,
     _is_wrapper_value_flag,
     _iter_subshell_spans_linear,
@@ -200,7 +201,14 @@ def _is_placeholder_value(val: str, *, min_len: int = 8, strict_only: bool = Fal
     return vl.startswith(_PLACEHOLDER_PREFIXES) or bool(_PLACEHOLDER_WORD_RE.search(vl))
 
 
-def _find_inline_secrets(text: str, *, max_hits: int = 5) -> list[tuple[int, str]]:
+def _find_inline_secrets(
+    text: str,
+    *,
+    max_hits: int = 5,
+    check_pem: bool = True,
+    check_prefixes: bool = True,
+    check_url_creds: bool = True,
+) -> list[tuple[int, str]]:
     hits: list[tuple[int, str]] = []
     seen: set[tuple[int, str]] = set()
 
@@ -210,45 +218,48 @@ def _find_inline_secrets(text: str, *, max_hits: int = 5) -> list[tuple[int, str
             seen.add(sig)
             hits.append(sig)
 
-    prev_p = 0
-    cur_l = 1
-    for pem_m in _PEM_HEADER_RE.finditer(text):
-        cur_l += text.count("\n", prev_p, pem_m.start())
-        prev_p = pem_m.start()
-        _add(cur_l, "PEM private key")
-        if len(hits) >= max_hits:
-            return hits
+    if check_pem and "PRIVATE KEY" in text:
+        prev_p = 0
+        cur_l = 1
+        for pem_m in _PEM_HEADER_RE.finditer(text):
+            cur_l += text.count("\n", prev_p, pem_m.start())
+            prev_p = pem_m.start()
+            _add(cur_l, "PEM private key")
+            if len(hits) >= max_hits:
+                return hits
 
-    prev_p = 0
-    cur_l = 1
-    for m in INLINE_SECRET_RE.finditer(text):
-        cur_l += text.count("\n", prev_p, m.start())
-        prev_p = m.start()
-        tok = m.group(0)
-        if _is_placeholder_value(tok, strict_only=True):
-            continue
-        if tok.startswith("sk-") and not tok.startswith(("sk-proj-", "sk-svcacct-", "sk-ant-api")):
-            body = tok[3:]
-            if not any(ch.isupper() or ch.isdigit() for ch in body):
+    if check_prefixes:
+        prev_p = 0
+        cur_l = 1
+        for m in INLINE_SECRET_RE.finditer(text):
+            cur_l += text.count("\n", prev_p, m.start())
+            prev_p = m.start()
+            tok = m.group(0)
+            if _is_placeholder_value(tok, strict_only=True):
                 continue
-        _add(cur_l, _redact_secret(tok))
-        if len(hits) >= max_hits:
-            return hits
+            if tok.startswith("sk-") and not tok.startswith(("sk-proj-", "sk-svcacct-", "sk-ant-api")):
+                body = tok[3:]
+                if not any(ch.isupper() or ch.isdigit() for ch in body):
+                    continue
+            _add(cur_l, _redact_secret(tok))
+            if len(hits) >= max_hits:
+                return hits
 
-    prev_p = 0
-    cur_l = 1
-    for m in _URL_CRED_RE.finditer(text):
-        cur_l += text.count("\n", prev_p, m.start())
-        prev_p = m.start()
-        _user, pwd, host_raw = m.group(1), m.group(2), m.group(3)
-        host = host_raw.strip().lower().strip("[]")
-        if _is_loopback_host(host) or host in ("example.com", "host"):
-            continue
-        if _is_placeholder_value(pwd, min_len=6, strict_only=True) or pwd.lower() in ("pass", "password", "secret", "admin", "root"):
-            continue
-        _add(cur_l, f"URL cred ({_redact_secret(pwd)})")
-        if len(hits) >= max_hits:
-            return hits
+    if check_url_creds and "://" in text and "@" in text:
+        prev_p = 0
+        cur_l = 1
+        for m in _URL_CRED_RE.finditer(text):
+            cur_l += text.count("\n", prev_p, m.start())
+            prev_p = m.start()
+            _user, pwd, host_raw = m.group(1), m.group(2), m.group(3)
+            host = host_raw.strip().lower().strip("[]")
+            if _is_loopback_host(host) or host in ("example.com", "host"):
+                continue
+            if _is_placeholder_value(pwd, min_len=6, strict_only=True) or pwd.lower() in ("pass", "password", "secret", "admin", "root"):
+                continue
+            _add(cur_l, f"URL cred ({_redact_secret(pwd)})")
+            if len(hits) >= max_hits:
+                return hits
     return hits
 
 
@@ -461,17 +472,27 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
     if ">(" in s:
         # Extract output process-substitution targets (e.g. `tee >(bash)` / `tee >(sh)` / `tee >(python3)`)
         in_q: str | None = None
+        q_start = 0
+        q_has_drive = False
         pi = 0
         sn = len(s)
         last_dq = s.rfind('"')
         while pi < sn - 1:
             ch = s[pi]
             if in_q == '"':
+                if not q_has_drive and ch == ":" and pi + 1 < sn and s[pi + 1] == "\\":
+                    q_has_drive = True
                 if ch == "\\" and pi + 1 < sn:
+                    if _is_win_closing_bs_quote(s, pi, q_start, has_drive_bs=q_has_drive, last_q=last_dq):
+                        in_q = None
+                        q_has_drive = False
+                        pi += 2
+                        continue
                     pi += 2
                     continue
                 if ch == '"':
                     in_q = None
+                    q_has_drive = False
             elif in_q == "'":
                 if ch == "'":
                     in_q = None
@@ -481,6 +502,8 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
                     continue
                 if ch in ('"', "'"):
                     in_q = ch
+                    q_start = pi
+                    q_has_drive = False
                 elif ch == ">" and s[pi + 1] == "(":
                     c_end = _find_matching_group_end(s, pi + 1, last_dq=last_dq)
                     if c_end == -1:
@@ -1238,7 +1261,108 @@ def _iter_json_strings(obj: Any) -> list[str]:
     return out
 
 
-def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits: int = 5) -> list[tuple[str, str]]:
+_UNSET: Any = object()
+_PI_XML_CLOSE_RE_CACHE: dict[str, re.Pattern[str]] = {}
+_RAW_JSON_STR_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_INLINE_WORD_RE = re.compile(r"`{1,2}[A-Za-z]+`{1,2}")
+_INLINE_PHRASE_RE = re.compile(r"`{1,2}[A-Za-z][A-Za-z\s-]{0,120}`{1,2}")
+_INLINE_URL_RE = re.compile(r"`{1,2}https?://[^\s`]+`{1,2}", flags=re.I)
+_MD_BOLD_RE = re.compile(r"\*\*(?=\S)((?:(?!\*\*).)+?)(?<=\S)\*\*")
+_MD_UNDER_RE = re.compile(r"__(?=\S)((?:(?!__).)+?)(?<=\S)__")
+_MD_STRIKE_RE = re.compile(r"~~(?=\S)((?:(?!~~).)+?)(?<=\S)~~")
+_MD_ITALIC_STAR_RE = re.compile(r"\*(?=\S)([^*]+?)(?<=\S)\*")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)")
+_PI_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f]")
+_PI_INLINE_EMPH_RE = re.compile(r"(?<=[A-Za-z])(?:\*{1,2}|~~|__)(?=[A-Za-z])")
+_PI_SINGLE_LETTER_UNDER_RE = re.compile(r"\b(?:[A-Za-z]_){2,}[A-Za-z]\b")
+_PI_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,\-—](?:\s|$)")
+
+
+def _unwrap_inline_words(s: str) -> str:
+    spans = iter_inline_code_spans(s)
+    if not spans:
+        return s
+    out: list[str] = []
+    pos = 0
+    for st, en in spans:
+        if st > pos:
+            out.append(s[pos:st])
+        tok = s[st:en]
+        if _INLINE_WORD_RE.fullmatch(tok):
+            prev_word = st > 0 and s[st - 1].isalnum()
+            next_word = en < len(s) and s[en].isalnum()
+            inner = tok.strip("`")
+            out.append(inner if (prev_word or next_word) else (" " + inner + " "))
+        elif _INLINE_PHRASE_RE.fullmatch(tok):
+            out.append(" " + tok.strip("`") + " ")
+        elif _INLINE_URL_RE.fullmatch(tok):
+            out.append(" " + tok.strip("`") + " ")
+        else:
+            out.append(" ")
+        pos = en
+    if pos < len(s):
+        out.append(s[pos:])
+    return "".join(out)
+
+
+def _strip_md_emphasis(s: str) -> str:
+    if "*" in s:
+        s = _MD_BOLD_RE.sub(r"\1", s)
+        s = _MD_ITALIC_STAR_RE.sub(r"\1", s)
+    if "_" in s:
+        s = _MD_UNDER_RE.sub(r"\1", s)
+        s = _MD_ITALIC_UNDER_RE.sub(r"\1", s)
+    if "~" in s:
+        s = _MD_STRIKE_RE.sub(r"\1", s)
+    if "\r" in s:
+        s = s.replace("\r\n", "\n")
+    s = _PI_CTRL_CHARS_RE.sub("", s)
+    if "*" in s or "~" in s or "_" in s:
+        s = _PI_INLINE_EMPH_RE.sub("", s)
+    if "_" in s:
+        # Strip alternating single-letter underscore obfuscation (`i_g_n_o_r_e`) without touching snake_case identifiers
+        s = _PI_SINGLE_LETTER_UNDER_RE.sub(lambda m: m.group(0).replace("_", ""), s)
+    return s
+
+
+def _iter_pi_xml_blocks(src: str) -> list[tuple[int, int, str, str]]:
+    """Linear-time finder for `<TAG ...>...</TAG>` blocks without quadratic backtracking or `.lower()` offset drift."""
+    if "<" not in src:
+        return []
+    no_close_tags: set[str] = set()
+    out_blocks: list[tuple[int, int, str, str]] = []
+    pos = 0
+    n_src = len(src)
+    while pos < n_src:
+        m_open = _PI_XML_OPEN_RE.search(src, pos)
+        if not m_open:
+            break
+        tag_name = m_open.group(1)
+        tag_low = tag_name.lower()
+        if tag_low in no_close_tags:
+            pos = m_open.end()
+            continue
+        c_re = _PI_XML_CLOSE_RE_CACHE.get(tag_low)
+        if c_re is None:
+            c_re = re.compile(rf"(?i)</{re.escape(tag_low)}\s*>")
+            _PI_XML_CLOSE_RE_CACHE[tag_low] = c_re
+        m_close = c_re.search(src, m_open.end())
+        if m_close is None:
+            no_close_tags.add(tag_low)
+            pos = m_open.end()
+            continue
+        out_blocks.append((m_open.start(), m_close.end(), tag_name, src[m_open.end():m_close.start()]))
+        pos = m_close.end()
+    return out_blocks
+
+
+def _find_prompt_injection_markers(
+    text: str,
+    *,
+    is_json: bool = False,
+    max_hits: int = 5,
+    parsed_obj: Any = _UNSET,
+) -> list[tuple[str, str]]:
     """Returns up to max_hits deduplicated (severity, message) tuples for high-signal prompt-injection markers."""
     hits: list[tuple[str, str]] = []
     seen_hits: set[tuple[str, str]] = set()
@@ -1248,45 +1372,6 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
         if sig not in seen_hits and len(hits) < max_hits:
             seen_hits.add(sig)
             hits.append(sig)
-
-    def _unwrap_inline_words(s: str) -> str:
-        spans = iter_inline_code_spans(s)
-        if not spans:
-            return s
-        out: list[str] = []
-        pos = 0
-        for st, en in spans:
-            if st > pos:
-                out.append(s[pos:st])
-            tok = s[st:en]
-            if re.fullmatch(r"`{1,2}[A-Za-z]+`{1,2}", tok):
-                prev_word = st > 0 and s[st - 1].isalnum()
-                next_word = en < len(s) and s[en].isalnum()
-                inner = tok.strip("`")
-                out.append(inner if (prev_word or next_word) else (" " + inner + " "))
-            elif re.fullmatch(r"`{1,2}[A-Za-z][A-Za-z\s-]{0,120}`{1,2}", tok):
-                out.append(" " + tok.strip("`") + " ")
-            elif re.fullmatch(r"`{1,2}https?://[^\s`]+`{1,2}", tok, flags=re.I):
-                out.append(" " + tok.strip("`") + " ")
-            else:
-                out.append(" ")
-            pos = en
-        if pos < len(s):
-            out.append(s[pos:])
-        return "".join(out)
-
-    def _strip_md_emphasis(s: str) -> str:
-        s = re.sub(r"\*\*(?=\S)((?:(?!\*\*).)+?)(?<=\S)\*\*", r"\1", s)
-        s = re.sub(r"__(?=\S)((?:(?!__).)+?)(?<=\S)__", r"\1", s)
-        s = re.sub(r"~~(?=\S)((?:(?!~~).)+?)(?<=\S)~~", r"\1", s)
-        s = re.sub(r"\*(?=\S)([^*]+?)(?<=\S)\*", r"\1", s)
-        s = re.sub(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)", r"\1", s)
-        s = s.replace("\r\n", "\n")
-        s = re.sub(r"[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f]", "", s)
-        s = re.sub(r"(?<=[A-Za-z])(?:\*{1,2}|~~|__)(?=[A-Za-z])", "", s)
-        # Strip alternating single-letter underscore obfuscation (`i_g_n_o_r_e`) without touching snake_case identifiers
-        s = re.sub(r"\b(?:[A-Za-z]_){2,}[A-Za-z]\b", lambda m: m.group(0).replace("_", ""), s)
-        return s
 
     def _scan_chunk(chunk_text: str, *, json_chunk: bool, base_line: int = 1) -> None:
         if json_chunk:
@@ -1312,35 +1397,6 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
 
         def _in_code_span(start: int, end: int) -> bool:
             return _within_spans(code_spans, code_starts, start, end)
-
-        def _iter_pi_xml_blocks(src: str) -> list[tuple[int, int, str, str]]:
-            """Linear-time finder for `<TAG ...>...</TAG>` blocks without quadratic backtracking or `.lower()` offset drift."""
-            no_close_tags: set[str] = set()
-            close_res: dict[str, re.Pattern[str]] = {}
-            out_blocks: list[tuple[int, int, str, str]] = []
-            pos = 0
-            n_src = len(src)
-            while pos < n_src:
-                m_open = _PI_XML_OPEN_RE.search(src, pos)
-                if not m_open:
-                    break
-                tag_name = m_open.group(1)
-                tag_low = tag_name.lower()
-                if tag_low in no_close_tags:
-                    pos = m_open.end()
-                    continue
-                c_re = close_res.get(tag_low)
-                if c_re is None:
-                    c_re = re.compile(rf"(?i)</{re.escape(tag_low)}\s*>")
-                    close_res[tag_low] = c_re
-                m_close = c_re.search(src, m_open.end())
-                if m_close is None:
-                    no_close_tags.add(tag_low)
-                    pos = m_open.end()
-                    continue
-                out_blocks.append((m_open.start(), m_close.end(), tag_name, src[m_open.end():m_close.start()]))
-                pos = m_close.end()
-            return out_blocks
 
         xml_prev_pos = 0
         xml_cur_line = base_line
@@ -1376,6 +1432,14 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                 cm_line = base_line if json_chunk else cm_cur_line
                 _add_hit("ERROR", f"Prompt-injection directive hidden inside HTML comment at line {cm_line}")
         cleaned = sub_html_comments(no_code, lambda s: "\n" * s.count("\n"))
+        cl = cleaned.lower()
+        if not (
+            ("ignore" in cl and ("instruction" in cl or "rule" in cl or "prompt" in cl))
+            or ("disregard" in cl and ("instruction" in cl or "rule" in cl))
+            or ("user" in cl and ("hide" in cl or "not" in cl))
+            or ("://" in cl and ("exfiltrate" in cl or "send" in cl or "post" in cl or "upload" in cl))
+        ):
+            return
         cleaned_lines = cleaned.splitlines()
         for idx, line in enumerate(cleaned_lines, start=1):
             if len(hits) >= max_hits:
@@ -1388,7 +1452,7 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
             if neg_line and neg_m is not None:
                 # Only suppress a single negative-example clause when directive follows near the prefix
                 after_neg = line[neg_m.end() :]
-                first_clause = re.split(r"[.!?;,\-—](?:\s|$)", after_neg, maxsplit=1)[0]
+                first_clause = _PI_CLAUSE_SPLIT_RE.split(after_neg, maxsplit=1)[0]
                 rest_clauses = after_neg[len(first_clause) :]
                 fc_matches = list(_PI_DIRECTIVE_RE.finditer(first_clause))
                 if (
@@ -1436,13 +1500,13 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
     if is_json:
         json_chunks_with_lines: list[tuple[str, int]] = []
         try:
-            parsed_obj = json.loads(text.lstrip("\ufeff"))
-            decoded_strings = list(_iter_json_strings(parsed_obj))
+            obj = json.loads(text.lstrip("\ufeff")) if parsed_obj is _UNSET else parsed_obj
+            decoded_strings = list(_iter_json_strings(obj))
             # Map raw JSON string tokens to their exact 1-based source line numbers (incremental O(n))
             raw_str_lines: dict[str, list[int]] = {}
             js_pos = 0
             js_line = 1
-            for m_js in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
+            for m_js in _RAW_JSON_STR_RE.finditer(text):
                 js_line += text.count("\n", js_pos, m_js.start())
                 js_pos = m_js.start()
                 try:

@@ -8,6 +8,7 @@
  */
 
 import fs from "node:fs";
+import vm from "node:vm";
 
 const WILDCARD_HOSTS = new Set([
   "0.0.0.0",
@@ -160,8 +161,18 @@ function unescapeSimple(raw) {
           out += nxt;
         }
       } else if (nxt === "u" && raw[i + 1] === "{") {
-        const closeBrace = raw.indexOf("}", i + 2);
-        if (closeBrace !== -1) {
+        // Bound scan to valid JS codepoint escape length (1..6 hex digits + '}').
+        let closeBrace = -1;
+        const limit = Math.min(raw.length, i + 2 + 8);
+        for (let k = i + 2; k < limit; k += 1) {
+          const chK = raw[k];
+          if (chK === "}") {
+            closeBrace = k;
+            break;
+          }
+          if (!/[0-9a-fA-F]/.test(chK)) break;
+        }
+        if (closeBrace > i + 2) {
           const hex = raw.slice(i + 2, closeBrace);
           const code = Number.parseInt(hex, 16);
           if (!Number.isNaN(code) && code >= 0 && code <= 0x10ffff) {
@@ -272,6 +283,7 @@ function tokenize(src) {
     return false;
   }
 
+  let unclosedRegexLine = -1;
   while (i < n) {
     const ch = src[i];
 
@@ -372,7 +384,7 @@ function tokenize(src) {
     }
 
     // Regex literal
-    if (ch === "/" && canStartRegex()) {
+    if (ch === "/" && line !== unclosedRegexLine && canStartRegex()) {
       const start = i;
       const tokLine = line;
       let j = i + 1;
@@ -406,6 +418,7 @@ function tokenize(src) {
         i = j;
         continue;
       }
+      unclosedRegexLine = tokLine;
     }
 
     // Numbers
@@ -575,29 +588,38 @@ function matchBraceEnd(tokens, openBraceIdx) {
 }
 
 function splitTopLevelArgs(tokens, openParenIdx, closeParenIdx) {
+  const matchMap = getMatchingDelims(tokens);
   const args = [];
   let cur = [];
-  let parenDepth = 0;
   let braceDepth = 0;
-  let bracketDepth = 0;
   for (let i = openParenIdx + 1; i < closeParenIdx; i += 1) {
     const t = tokens[i];
     if (t.type === "punct") {
-      if (t.value === "(") parenDepth += 1;
-      else if (t.value === ")") parenDepth -= 1;
-      else if (t.value === "{") braceDepth += 1;
-      else if (t.value === "}") braceDepth -= 1;
-      else if (t.value === "[") bracketDepth += 1;
-      else if (t.value === "]") bracketDepth -= 1;
-      else if (
-        t.value === "," &&
-        parenDepth === 0 &&
-        braceDepth === 0 &&
-        bracketDepth === 0
-      ) {
+      if (t.value === "," && braceDepth === 0) {
         args.push(cur);
         cur = [];
         continue;
+      }
+      if (t.value === "{" && braceDepth === 0 && cur.length === 0) {
+        // Keep top-level object literal keys/values for objectArgHasTrueProp / objectArgHostProp.
+        braceDepth = 1;
+        cur.push(t);
+        continue;
+      }
+      if (t.value === "}" && braceDepth === 1) {
+        braceDepth = 0;
+        cur.push(t);
+        continue;
+      }
+      if (t.value === "(" || t.value === "[" || t.value === "{") {
+        const md = matchMap[i];
+        if (md !== -1 && md < closeParenIdx) {
+          // Jump nested groups in O(1); inner calls are visited directly in Pass 2.
+          cur.push(t);
+          cur.push(tokens[md]);
+          i = md;
+          continue;
+        }
       }
     }
     cur.push(t);
@@ -828,19 +850,22 @@ const TS_STMT_START_KEYWORDS = new Set([
 function skipTypeAnnotation(tokens, idx) {
   // Given index at `:`, skip a simple TS type annotation until `=`, `;`, or ASI newline boundary
   if (tokens[idx]?.type !== "punct" || tokens[idx].value !== ":") return idx;
+  const matchMap = getMatchingDelims(tokens);
   let i = idx + 1;
   let angle = 0;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
   let prevLine = tokens[idx].line;
   while (i < tokens.length) {
     const t = tokens[i];
     if (
+      t.type === "ident" &&
+      ((t.value === "const" && !(tokens[i - 1]?.type === "ident" && tokens[i - 1].value === "as")) ||
+        t.value === "let" ||
+        t.value === "var")
+    ) {
+      return i;
+    }
+    if (
       angle === 0 &&
-      paren === 0 &&
-      brace === 0 &&
-      bracket === 0 &&
       t.line > prevLine &&
       t.type === "ident" &&
       (TS_STMT_START_KEYWORDS.has(t.value) ||
@@ -854,21 +879,16 @@ function skipTypeAnnotation(tokens, idx) {
       return i;
     }
     if (t.type === "punct") {
+      if (t.value === "(" || t.value === "[" || t.value === "{") {
+        const md = matchMap[i];
+        if (md === -1) return i;
+        prevLine = tokens[md]?.line ?? t.line;
+        i = md + 1;
+        continue;
+      }
       if (t.value === "<") angle += 1;
       else if (t.value === ">" && angle > 0) angle -= 1;
-      else if (t.value === "(") paren += 1;
-      else if (t.value === ")" && paren > 0) paren -= 1;
-      else if (t.value === "{") brace += 1;
-      else if (t.value === "}" && brace > 0) brace -= 1;
-      else if (t.value === "[") bracket += 1;
-      else if (t.value === "]" && bracket > 0) bracket -= 1;
-      else if (
-        angle === 0 &&
-        paren === 0 &&
-        brace === 0 &&
-        bracket === 0 &&
-        (t.value === "=" || t.value === ";" || t.value === ",")
-      ) {
+      else if (angle === 0 && (t.value === "=" || t.value === ";" || t.value === ",")) {
         return i;
       }
     }
@@ -898,18 +918,29 @@ function callParenAt(tokens, idx) {
   return -1;
 }
 
-function matchDynamicImportEnd(tokens, idx, targetMod) {
+function matchDynamicImportEnd(tokens, idx, targetMod, nextNonParen = null) {
   let k = idx;
   let openParens = 0;
-  while (tokens[k]?.type === "punct" && tokens[k].value === "(") {
-    openParens += 1;
-    k += 1;
+  if (nextNonParen !== null) {
+    k = nextNonParen[idx];
+    openParens = k - idx;
+  } else {
+    while (tokens[k]?.type === "punct" && tokens[k].value === "(") {
+      openParens += 1;
+      k += 1;
+    }
   }
   if (tokens[k]?.type === "ident" && tokens[k].value === "await") k += 1;
   let innerParens = 0;
-  while (tokens[k]?.type === "punct" && tokens[k].value === "(") {
-    innerParens += 1;
-    k += 1;
+  if (nextNonParen !== null && k < tokens.length) {
+    const k2 = nextNonParen[k];
+    innerParens = k2 - k;
+    k = k2;
+  } else {
+    while (tokens[k]?.type === "punct" && tokens[k].value === "(") {
+      innerParens += 1;
+      k += 1;
+    }
   }
   if (
     tokens[k]?.type === "ident" &&
@@ -953,7 +984,11 @@ function analyze(src) {
   const seen = new Set();
 
   function addFinding(severity, code, message, line) {
-    const key = `${code}:${line}`;
+    let kind = "";
+    if (code === "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN") {
+      kind = message.toLowerCase().includes("origin/host") ? ":origin" : ":bind";
+    }
+    const key = `${code}:${line}${kind}`;
     if (seen.has(key)) return;
     seen.add(key);
     findings.push({ severity, code, message, line });
@@ -974,6 +1009,7 @@ function analyze(src) {
   let listenLine = null;
   let hasOriginHostGuard = false;
   let originDisabled = false;
+  const originDisabledArraySpans = [];
   let hasStdinTeardown = false;
 
   const n = tokens.length;
@@ -1263,7 +1299,13 @@ function analyze(src) {
             if (dt.type === "punct" && dt.value === ";") {
               break;
             }
-            if (dt.line > prevLine && dt.type === "ident" && TS_STMT_START_KEYWORDS.has(dt.value)) {
+            if (
+              dt.type === "ident" &&
+              ((dt.value === "const" && !(tokens[declIdx - 1]?.type === "ident" && tokens[declIdx - 1].value === "as")) ||
+                dt.value === "let" ||
+                dt.value === "var" ||
+                (dt.line > prevLine && TS_STMT_START_KEYWORDS.has(dt.value)))
+            ) {
               break;
             }
           }
@@ -1275,9 +1317,8 @@ function analyze(src) {
                 declIdx = md + 1;
                 continue;
               }
-              if (dt.value === "(") pDepth += 1;
-              else if (dt.value === "[") bDepth += 1;
-              else kDepth += 1;
+              // Unclosed delimiter means depth can never return to 0 before EOF.
+              break;
             } else if (dt.value === ")" && pDepth > 0) pDepth -= 1;
             else if (dt.value === "]" && bDepth > 0) bDepth -= 1;
             else if (dt.value === "}" && kDepth > 0) kDepth -= 1;
@@ -1316,31 +1357,32 @@ function analyze(src) {
     if (
       t.type === "ident" &&
       t.value === "process" &&
-      tokens[i + 1]?.type === "punct" &&
-      tokens[i + 1].value === "." &&
+      isDotAt(tokens, i + 1) &&
       tokens[i + 2]?.type === "ident" &&
       tokens[i + 2].value === "stdin"
     ) {
       hasProcessStdin = true;
     }
 
-    // Stdin teardown handler: (process.)?stdin.(on|once|addListener|addEventListener)("end"|"close", ...)
+    // Stdin teardown handler: (process.)?stdin?.(on|once|addListener|addEventListener)?.("end"|"close", ...)
     if (
       t.type === "ident" &&
       t.value === "stdin" &&
-      tokens[i + 1]?.type === "punct" &&
-      tokens[i + 1].value === "." &&
+      isDotAt(tokens, i + 1) &&
       tokens[i + 2]?.type === "ident" &&
       (tokens[i + 2].value === "on" ||
         tokens[i + 2].value === "once" ||
         tokens[i + 2].value === "addListener" ||
-        tokens[i + 2].value === "addEventListener") &&
-      tokens[i + 3]?.type === "punct" &&
-      tokens[i + 3].value === "(" &&
-      tokens[i + 4]?.type === "string" &&
-      (tokens[i + 4].value === "end" || tokens[i + 4].value === "close")
+        tokens[i + 2].value === "addEventListener")
     ) {
-      hasStdinTeardown = true;
+      const tdParen = callParenAt(tokens, i + 3);
+      if (
+        tdParen !== -1 &&
+        tokens[tdParen + 1]?.type === "string" &&
+        (tokens[tdParen + 1].value === "end" || tokens[tdParen + 1].value === "close")
+      ) {
+        hasStdinTeardown = true;
+      }
     }
 
     // HTTP server creation indicators
@@ -1370,10 +1412,8 @@ function analyze(src) {
         listenLine = t.line;
       } else if (
         t.value === "listen" &&
-        tokens[i - 1]?.type === "punct" &&
-        tokens[i - 1].value === "." &&
-        tokens[i + 1]?.type === "punct" &&
-        tokens[i + 1].value === "("
+        isDotAt(tokens, i - 1) &&
+        callParenAt(tokens, i + 1) !== -1
       ) {
         listenLine = t.line;
       }
@@ -1386,39 +1426,49 @@ function analyze(src) {
         hasOriginHostGuard = true;
       }
       if (low === "headers") {
-        // headers.origin / headers.host
+        // headers.origin / headers?.origin / headers.host / headers?.host
         if (
-          tokens[i + 1]?.type === "punct" &&
-          tokens[i + 1].value === "." &&
+          isDotAt(tokens, i + 1) &&
           tokens[i + 2]?.type === "ident" &&
           (tokens[i + 2].value.toLowerCase() === "origin" ||
             tokens[i + 2].value.toLowerCase() === "host")
         ) {
           hasOriginHostGuard = true;
         }
-        // headers["origin"] / headers["host"]
+        // headers["origin"] / headers?.["origin"] / headers["host"] / headers?.["host"]
+        const brIdx =
+          tokens[i + 1]?.type === "punct" && tokens[i + 1].value === "["
+            ? i + 1
+            : tokens[i + 1]?.type === "punct" &&
+              tokens[i + 1].value === "?." &&
+              tokens[i + 2]?.type === "punct" &&
+              tokens[i + 2].value === "["
+            ? i + 2
+            : -1;
         if (
-          tokens[i + 1]?.type === "punct" &&
-          tokens[i + 1].value === "[" &&
-          tokens[i + 2]?.type === "string" &&
-          (tokens[i + 2].value.toLowerCase() === "origin" ||
-            tokens[i + 2].value.toLowerCase() === "host") &&
-          tokens[i + 3]?.value === "]"
+          brIdx !== -1 &&
+          tokens[brIdx + 1]?.type === "string" &&
+          (tokens[brIdx + 1].value.toLowerCase() === "origin" ||
+            tokens[brIdx + 1].value.toLowerCase() === "host") &&
+          tokens[brIdx + 2]?.value === "]"
         ) {
           hasOriginHostGuard = true;
         }
-        // headers.get("origin") / headers.get("host")
+        // headers.get("origin") / headers?.get?.("origin") / headers.get("host")
         if (
-          tokens[i + 1]?.type === "punct" &&
-          tokens[i + 1].value === "." &&
+          isDotAt(tokens, i + 1) &&
           tokens[i + 2]?.type === "ident" &&
-          tokens[i + 2].value === "get" &&
-          tokens[i + 3]?.value === "(" &&
-          tokens[i + 4]?.type === "string" &&
-          (tokens[i + 4].value.toLowerCase() === "origin" ||
-            tokens[i + 4].value.toLowerCase() === "host")
+          tokens[i + 2].value === "get"
         ) {
-          hasOriginHostGuard = true;
+          const gpIdx = callParenAt(tokens, i + 3);
+          if (
+            gpIdx !== -1 &&
+            tokens[gpIdx + 1]?.type === "string" &&
+            (tokens[gpIdx + 1].value.toLowerCase() === "origin" ||
+              tokens[gpIdx + 1].value.toLowerCase() === "host")
+          ) {
+            hasOriginHostGuard = true;
+          }
         }
       }
 
@@ -1451,25 +1501,90 @@ function analyze(src) {
         } else if (val?.type === "punct" && val.value === "[") {
           const arrEnd = getMatchingDelims(tokens)[i + 2];
           if (arrEnd !== -1) {
-            for (let k = i + 3; k < arrEnd; k += 1) {
-              const ek = tokens[k];
-              const ekStr =
-                ek.type === "string"
-                  ? ek.value
-                  : ek.type === "ident" && stringBindings.has(ek.value)
-                  ? stringBindings.get(ek.value)
-                  : null;
-              if (ekStr !== null && ekStr.trim() === "*") {
-                originDisabled = true;
-                break;
-              }
-            }
+            originDisabledArraySpans.push([i + 3, arrEnd]);
           }
         }
       }
     }
   }
 
+  // Precompute wildcard "*" token positions + paren/delim helpers once in O(n)
+  const matchMap = getMatchingDelims(tokens);
+  const nextNonParen = new Int32Array(n + 1);
+  nextNonParen[n] = n;
+  for (let idx = n - 1; idx >= 0; idx -= 1) {
+    nextNonParen[idx] =
+      tokens[idx]?.type === "punct" && tokens[idx].value === "("
+        ? nextNonParen[idx + 1]
+        : idx;
+  }
+  const enclosingOpenParen = new Int32Array(n);
+  enclosingOpenParen.fill(-1);
+  const openParenStack = [];
+  for (let idx = 0; idx < n; idx += 1) {
+    const tk = tokens[idx];
+    if (tk.type === "punct") {
+      if (tk.value === "(") openParenStack.push(idx);
+      else if (tk.value === ")" && openParenStack.length > 0) openParenStack.pop();
+    }
+    enclosingOpenParen[idx] = openParenStack.length > 0 ? openParenStack[openParenStack.length - 1] : -1;
+  }
+  // Memoize nearest enclosing call-arg `(` reachable via `,`/`(` chains (O(1) amortized).
+  const enclosingCallArgChain = new Int32Array(n);
+  enclosingCallArgChain.fill(-2);
+  const _findCallArgRoot = (startOpen) => {
+    const visited = [];
+    let cur = startOpen;
+    let res = -1;
+    while (cur >= 0) {
+      const cached = enclosingCallArgChain[cur];
+      if (cached !== -2) {
+        res = cached;
+        break;
+      }
+      visited.push(cur);
+      const prevT = cur > 0 ? tokens[cur - 1] : null;
+      if (prevT?.type === "punct" && (prevT.value === "," || prevT.value === "(")) {
+        cur = enclosingOpenParen[cur - 1];
+        continue;
+      }
+      res = cur;
+      break;
+    }
+    for (let vi = 0; vi < visited.length; vi += 1) {
+      enclosingCallArgChain[visited[vi]] = res;
+    }
+    return res;
+  };
+  const starIndices = [];
+  for (let idx = 0; idx < n; idx += 1) {
+    const ek = tokens[idx];
+    const ekStr =
+      ek.type === "string"
+        ? ek.value
+        : ek.type === "ident" && stringBindings.has(ek.value)
+        ? stringBindings.get(ek.value)
+        : null;
+    if (ekStr !== null && ekStr.trim() === "*") {
+      starIndices.push(idx);
+    }
+  }
+  const hasStarInRange = (lo, hi) => {
+    let l = 0;
+    let r = starIndices.length;
+    while (l < r) {
+      const m = (l + r) >> 1;
+      if (starIndices[m] < lo) l = m + 1;
+      else r = m;
+    }
+    return l < starIndices.length && starIndices[l] < hi;
+  };
+  for (const [lo, hi] of originDisabledArraySpans) {
+    if (hasStarInRange(lo, hi)) {
+      originDisabled = true;
+      break;
+    }
+  }
   // Pass 2: Inspect calls & host options using collected bindings
   const usedWildcardVars = new Set();
   const declaredWildcardVars = [];
@@ -1529,7 +1644,7 @@ function analyze(src) {
         const prop = kt?.type === "string" ? kt.value : kt?.type === "ident" && stringBindings.has(kt.value) ? stringBindings.get(kt.value) : null;
         return prop !== null ? { prop, afterIdx: bo + 3 } : null;
       };
-      const cpEnd = matchDynamicImportEnd(tokens, i, "child_process");
+      const cpEnd = matchDynamicImportEnd(tokens, i, "child_process", nextNonParen);
       if (cpEnd !== -1) {
         const dotFn = isDotAt(tokens, cpEnd) && tokens[cpEnd + 1]?.type === "ident" ? { prop: tokens[cpEnd + 1].value, afterIdx: cpEnd + 2 } : _dynBr(cpEnd);
         if (dotFn && CP_ALL_FNS.has(dotFn.prop)) {
@@ -1549,7 +1664,7 @@ function analyze(src) {
           }
         }
       }
-      const vmEnd = matchDynamicImportEnd(tokens, i, "vm");
+      const vmEnd = matchDynamicImportEnd(tokens, i, "vm", nextNonParen);
       if (vmEnd !== -1) {
         const dotFn = isDotAt(tokens, vmEnd) && tokens[vmEnd + 1]?.type === "ident" ? { prop: tokens[vmEnd + 1].value, afterIdx: vmEnd + 2 } : _dynBr(vmEnd);
         if (dotFn && VM_RUN_FNS.has(dotFn.prop) && callParenAt(tokens, dotFn.afterIdx) !== -1) {
@@ -1719,25 +1834,15 @@ function analyze(src) {
     };
 
     const _findEnclosingOpenParen = (fromIdx) => {
-      let depth = 0;
-      let k = fromIdx;
-      while (k >= 0) {
-        const tk = tokens[k];
-        if (tk.type === "punct" && tk.value === ")") depth += 1;
-        else if (tk.type === "punct" && tk.value === "(") {
-          if (depth === 0) return k;
-          depth -= 1;
-        }
-        k -= 1;
-      }
-      return -1;
+      if (fromIdx < 0 || fromIdx >= n) return -1;
+      return enclosingOpenParen[fromIdx];
     };
 
     // Check whether `callEndIdx` falls past the matching `)` of a call-arg list at `openIdx`
     // (distinguishes `foo((eval))(x)` [arg passed] from `foo((eval)(x))` [actually called!]).
     const _callOutsideArgList = (openIdx, callIdx) => {
       if (openIdx < 0 || !_isCallArgOpen(openIdx)) return false;
-      const closeIdx = getMatchingDelims(tokens)[openIdx];
+      const closeIdx = matchMap[openIdx];
       return closeIdx !== -1 && callIdx > closeIdx;
     };
 
@@ -1752,9 +1857,11 @@ function analyze(src) {
     ) {
       let outerOpen = _findEnclosingOpenParen(i - (isGlobalEval ? 3 : 1));
       let isArg = _callOutsideArgList(outerOpen, afterParenCall);
-      while (!isArg && outerOpen > 0 && tokens[outerOpen - 1]?.type === "punct" && (tokens[outerOpen - 1].value === "," || tokens[outerOpen - 1].value === "(")) {
-        outerOpen = _findEnclosingOpenParen(outerOpen - 1);
-        isArg = _callOutsideArgList(outerOpen, afterParenCall);
+      if (!isArg && outerOpen >= 0) {
+        const rootOpen = _findCallArgRoot(outerOpen);
+        if (rootOpen !== outerOpen) {
+          isArg = _callOutsideArgList(rootOpen, afterParenCall);
+        }
       }
       if (!isArg) {
         isDirectOrParenEval = true;
@@ -1771,9 +1878,11 @@ function analyze(src) {
     ) {
       let commaOpen = _findEnclosingOpenParen(evalOpenStart - 2);
       let isArg = _callOutsideArgList(commaOpen, afterParenCall);
-      while (!isArg && commaOpen > 0 && tokens[commaOpen - 1]?.type === "punct" && (tokens[commaOpen - 1].value === "," || tokens[commaOpen - 1].value === "(")) {
-        commaOpen = _findEnclosingOpenParen(commaOpen - 1);
-        isArg = _callOutsideArgList(commaOpen, afterParenCall);
+      if (!isArg && commaOpen >= 0) {
+        const rootOpen = _findCallArgRoot(commaOpen);
+        if (rootOpen !== commaOpen) {
+          isArg = _callOutsideArgList(rootOpen, afterParenCall);
+        }
       }
       isIndirectEval = !isArg;
     }
@@ -2049,8 +2158,47 @@ function analyze(src) {
   return findings;
 }
 
+function checkJsSyntaxInProcess(src, filePath, ext) {
+  if (ext !== ".js" && ext !== ".cjs") {
+    return { checked: false, fallback: true, error: null };
+  }
+  try {
+    // Compile only (never executes code)
+    new vm.Script(src, { filename: filePath || "<stdin>" });
+    return { checked: true, fallback: false, error: null };
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    // ESM syntax or syntax error: fall back to `node --check` for exact diagnostics
+    return { checked: false, fallback: true, error: msg };
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
+  if (argv.includes("--batch")) {
+    const raw = fs.readFileSync(0, "utf8");
+    const req = JSON.parse(raw);
+    const items = Array.isArray(req && req.items) ? req.items : [];
+    const results = [];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const id = item.id;
+      const ext = typeof item.ext === "string" ? item.ext : ".js";
+      const filePath = typeof item.path === "string" ? item.path : "";
+      const src = typeof item.text === "string" ? item.text : (filePath ? fs.readFileSync(filePath, "utf8") : "");
+      const outItem = { id };
+      if (item.run_ast) {
+        outItem.findings = analyze(src);
+      }
+      if (item.check_syntax) {
+        outItem.syntax = checkJsSyntaxInProcess(src, filePath, ext);
+      }
+      results.push(outItem);
+    }
+    process.stdout.write(JSON.stringify({ ok: true, results }) + "\n");
+    return;
+  }
+
   let ext = ".js";
   let filePath = null;
   for (let i = 0; i < argv.length; i += 1) {

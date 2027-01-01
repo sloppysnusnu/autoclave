@@ -7,7 +7,6 @@ import argparse
 import json
 import math
 import os
-import platform
 import re
 import sys
 from pathlib import Path
@@ -21,6 +20,7 @@ from .constants import (
     SUPPORTED_HARNESSES,
     _strip_ext_path_prefix,
     get_candidate_roots,
+    get_os_name,
     is_link_or_junction,
     parse_harnesses,
     parse_target_spec,
@@ -92,6 +92,7 @@ def _scan_skills_root(
     seen_skill_dirs: set[str],
     token_mode: str,
     harness: str = "antigravity",
+    include_budget: bool = True,
 ) -> int:
     if is_link_or_junction(root) or not root.is_dir():
         return 0
@@ -144,18 +145,19 @@ def _scan_skills_root(
                 "top_level": True,
             }
         )
-        fm_text = f"{fm_name or plugin_name}: {fm_desc}"
-        budget_entries.append(
-            {
-                "slug": slug,
-                "kind": "skill",
-                "ownership": ownership,
-                "enabled": enabled,
-                "harness": harness,
-                "frontmatter": text_metrics(fm_text, token_mode=token_mode),
-                "body": text_metrics(body_text, token_mode=token_mode),
-            }
-        )
+        if include_budget:
+            fm_text = f"{fm_name or plugin_name}: {fm_desc}"
+            budget_entries.append(
+                {
+                    "slug": slug,
+                    "kind": "skill",
+                    "ownership": ownership,
+                    "enabled": enabled,
+                    "harness": harness,
+                    "frontmatter": text_metrics(fm_text, token_mode=token_mode),
+                    "body": text_metrics(body_text, token_mode=token_mode),
+                }
+            )
         count += 1
 
     for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
@@ -212,18 +214,19 @@ def _scan_skills_root(
                 "harness": harness,
             }
         )
-        fm_text = f"{fm_name or item.name}: {fm_desc}"
-        budget_entries.append(
-            {
-                "slug": slug,
-                "kind": "skill",
-                "ownership": ownership,
-                "enabled": enabled,
-                "harness": harness,
-                "frontmatter": text_metrics(fm_text, token_mode=token_mode),
-                "body": text_metrics(body_text, token_mode=token_mode),
-            }
-        )
+        if include_budget:
+            fm_text = f"{fm_name or item.name}: {fm_desc}"
+            budget_entries.append(
+                {
+                    "slug": slug,
+                    "kind": "skill",
+                    "ownership": ownership,
+                    "enabled": enabled,
+                    "harness": harness,
+                    "frontmatter": text_metrics(fm_text, token_mode=token_mode),
+                    "body": text_metrics(body_text, token_mode=token_mode),
+                }
+            )
         count += 1
     return count
 
@@ -242,6 +245,8 @@ def _scan_plugins_root(
     seen_skill_dirs: set[str],
     token_mode: str,
     use_cfg_plugins: bool = False,
+    include_budget: bool = True,
+    target_plugin: str | None = None,
 ) -> set[str]:
     found_names: set[str] = set()
     if not root.is_dir() or is_link_or_junction(root):
@@ -253,6 +258,8 @@ def _scan_plugins_root(
             continue
         pname = pdir.name
         found_names.add(pname)
+        if target_plugin is not None and pname != target_plugin:
+            continue
         raw_p_cfg = cfg_plugins.get(pname) if use_cfg_plugins else None
         if raw_p_cfg is None and cfg_plugins_ci is not None:
             raw_p_cfg = cfg_plugins_ci.get(os.path.normcase(pname))
@@ -298,9 +305,10 @@ def _scan_plugins_root(
             seen_skill_dirs,
             token_mode,
             harness=harness,
+            include_budget=include_budget,
         )
         rules_dir = pdir / "rules"
-        if rules_dir.is_dir() and not is_link_or_junction(rules_dir):
+        if include_budget and rules_dir.is_dir() and not is_link_or_junction(rules_dir):
             for rf in sorted(
                 [p for p in rules_dir.iterdir() if p.suffix.lower() in (".md", ".mdc")],
                 key=lambda p: p.name.lower(),
@@ -520,6 +528,9 @@ def scan_inventory(
     token_mode: str = "content_aware",
     harnesses: tuple[str, ...] | list[str] | str = ("antigravity",),
     workspace: Path | None = None,
+    *,
+    include_budget: bool = True,
+    target_plugin: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     parsed_harnesses = parse_harnesses(harnesses)
     ws_path: Path | None = Path(workspace).expanduser() if workspace is not None else None
@@ -556,31 +567,33 @@ def scan_inventory(
     seen_skill_dirs: set[str] = set()
 
     # Antigravity roots
-    for key, ownership in (
-        ("agents_skills", "OWNED"),
-        ("ws_agents_skills", "OWNED"),
-        ("config_skills", "OWNED"),
-        ("builtin_skills", "BUILTIN"),
-    ):
-        if key in roots:
-            _scan_skills_root(
-                roots[key], ownership, True, None, skills, budget_entries,
-                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="antigravity",
-            )
+    if target_plugin is None:
+        for key, ownership in (
+            ("agents_skills", "OWNED"),
+            ("ws_agents_skills", "OWNED"),
+            ("config_skills", "OWNED"),
+            ("builtin_skills", "BUILTIN"),
+        ):
+            if key in roots:
+                _scan_skills_root(
+                    roots[key], ownership, True, None, skills, budget_entries,
+                    stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="antigravity",
+                    include_budget=include_budget,
+                )
 
     plugin_dirs_on_disk: set[str] = set()
     if "config_plugins" in roots:
         plugin_dirs_on_disk = _scan_plugins_root(
             roots["config_plugins"], "antigravity", cfg_plugins, owners, skills, plugins,
             plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs,
-            token_mode, use_cfg_plugins=True,
+            token_mode, use_cfg_plugins=True, include_budget=include_budget, target_plugin=target_plugin,
         )
     for key in ("agents_plugins", "ws_agents_plugins", "ws_underscore_agents_plugins"):
         if key in roots:
             _scan_plugins_root(
                 roots[key], "antigravity", cfg_plugins, owners, skills, plugins,
                 plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs,
-                token_mode, use_cfg_plugins=False,
+                token_mode, use_cfg_plugins=False, include_budget=include_budget, target_plugin=target_plugin,
             )
 
     has_config_plugins_dir = (
@@ -597,71 +610,86 @@ def scan_inventory(
     else:
         orphaned_keys = []
 
-    _scan_always_on_files(roots, ("gemini_md", "agents_md"), "antigravity", budget_entries, token_mode)
-    for key, prefix in (("config_rules", "rule--config"), ("agents_rules", "rule--agents"), ("ws_agents_rules", "rule--ws")):
-        if key in roots:
-            _scan_rules_dir(roots[key], prefix, "antigravity", budget_entries, token_mode, extensions=(".md",))
-    if "agy_mcp_dir" in roots:
-        _scan_agy_mcp_dir(roots["agy_mcp_dir"], plugins, budget_entries, token_mode)
+    if include_budget:
+        _scan_always_on_files(roots, ("gemini_md", "agents_md"), "antigravity", budget_entries, token_mode)
+        for key, prefix in (("config_rules", "rule--config"), ("agents_rules", "rule--agents"), ("ws_agents_rules", "rule--ws")):
+            if key in roots:
+                _scan_rules_dir(roots[key], prefix, "antigravity", budget_entries, token_mode, extensions=(".md",))
+        if "agy_mcp_dir" in roots:
+            _scan_agy_mcp_dir(roots["agy_mcp_dir"], plugins, budget_entries, token_mode)
 
     # Claude Code roots
-    for key in ("claude_skills", "ws_claude_skills"):
-        if key in roots:
-            _scan_skills_root(
-                roots[key], "OWNED", True, None, skills, budget_entries,
-                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="claude-code",
-            )
+    if target_plugin is None:
+        for key in ("claude_skills", "ws_claude_skills"):
+            if key in roots:
+                _scan_skills_root(
+                    roots[key], "OWNED", True, None, skills, budget_entries,
+                    stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="claude-code",
+                    include_budget=include_budget,
+                )
     if "claude_plugins" in roots:
         _scan_plugins_root(
             roots["claude_plugins"], "claude-code", cfg_plugins, owners, skills, plugins,
             plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs, token_mode,
+            include_budget=include_budget, target_plugin=target_plugin,
         )
-    _scan_always_on_files(roots, ("claude_md", "ws_claude_md"), "claude-code", budget_entries, token_mode)
-    if "ws_claude_commands" in roots:
-        _scan_rules_dir(roots["ws_claude_commands"], "cmd--claude-code", "claude-code", budget_entries, token_mode, extensions=(".md",))
-    if "ws_claude_mcp_json" in roots:
-        _scan_mcp_json_file(roots["ws_claude_mcp_json"], "mcp--ws-claude", "claude-code", budget_entries, token_mode)
+    if include_budget:
+        _scan_always_on_files(roots, ("claude_md", "ws_claude_md"), "claude-code", budget_entries, token_mode)
+        if "ws_claude_commands" in roots:
+            _scan_rules_dir(roots["ws_claude_commands"], "cmd--claude-code", "claude-code", budget_entries, token_mode, extensions=(".md",))
+        if "ws_claude_mcp_json" in roots:
+            _scan_mcp_json_file(roots["ws_claude_mcp_json"], "mcp--ws-claude", "claude-code", budget_entries, token_mode)
 
     # Cursor roots
-    for key in ("cursor_skills", "ws_cursor_skills"):
-        if key in roots:
-            _scan_skills_root(
-                roots[key], "OWNED", True, None, skills, budget_entries,
-                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="cursor",
-            )
-    for key, prefix in (("cursor_rules", "rule--cursor"), ("ws_cursor_rules", "rule--ws-cursor")):
-        if key in roots:
-            _scan_rules_dir(roots[key], prefix, "cursor", budget_entries, token_mode, extensions=(".md", ".mdc"))
-    _scan_always_on_files(roots, ("ws_cursorrules", "ws_cursor_agents_md"), "cursor", budget_entries, token_mode)
-    for key, slug in (("cursor_mcp_json", "mcp--cursor"), ("ws_cursor_mcp_json", "mcp--ws-cursor")):
-        if key in roots:
-            _scan_mcp_json_file(roots[key], slug, "cursor", budget_entries, token_mode)
+    if target_plugin is None:
+        for key in ("cursor_skills", "ws_cursor_skills"):
+            if key in roots:
+                _scan_skills_root(
+                    roots[key], "OWNED", True, None, skills, budget_entries,
+                    stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="cursor",
+                    include_budget=include_budget,
+                )
+    if include_budget:
+        for key, prefix in (("cursor_rules", "rule--cursor"), ("ws_cursor_rules", "rule--ws-cursor")):
+            if key in roots:
+                _scan_rules_dir(roots[key], prefix, "cursor", budget_entries, token_mode, extensions=(".md", ".mdc"))
+        _scan_always_on_files(roots, ("ws_cursorrules", "ws_cursor_agents_md"), "cursor", budget_entries, token_mode)
+        for key, slug in (("cursor_mcp_json", "mcp--cursor"), ("ws_cursor_mcp_json", "mcp--ws-cursor")):
+            if key in roots:
+                _scan_mcp_json_file(roots[key], slug, "cursor", budget_entries, token_mode)
 
     # Codex roots
-    for key in ("codex_skills", "codex_agents_skills", "ws_codex_skills", "ws_codex_agents_skills"):
-        if key in roots:
-            _scan_skills_root(
-                roots[key], "OWNED", True, None, skills, budget_entries,
-                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="codex",
-            )
-    _scan_always_on_files(roots, ("codex_agents_md", "ws_codex_agents_md"), "codex", budget_entries, token_mode)
+    if target_plugin is None:
+        for key in ("codex_skills", "codex_agents_skills", "ws_codex_skills", "ws_codex_agents_skills"):
+            if key in roots:
+                _scan_skills_root(
+                    roots[key], "OWNED", True, None, skills, budget_entries,
+                    stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="codex",
+                    include_budget=include_budget,
+                )
+    if include_budget:
+        _scan_always_on_files(roots, ("codex_agents_md", "ws_codex_agents_md"), "codex", budget_entries, token_mode)
 
     # Gemini CLI roots
     if "gemini_extensions" in roots:
         _scan_plugins_root(
             roots["gemini_extensions"], "gemini-cli", cfg_plugins, owners, skills, plugins,
             plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs, token_mode,
+            include_budget=include_budget, target_plugin=target_plugin,
         )
-    for key in ("gemini_skills", "ws_gemini_skills"):
-        if key in roots:
-            _scan_skills_root(
-                roots[key], "OWNED", True, None, skills, budget_entries,
-                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="gemini-cli",
-            )
-    _scan_always_on_files(roots, ("gemini_cli_md", "ws_gemini_md"), "gemini-cli", budget_entries, token_mode)
+    if target_plugin is None:
+        for key in ("gemini_skills", "ws_gemini_skills"):
+            if key in roots:
+                _scan_skills_root(
+                    roots[key], "OWNED", True, None, skills, budget_entries,
+                    stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="gemini-cli",
+                    include_budget=include_budget,
+                )
+    if include_budget:
+        _scan_always_on_files(roots, ("gemini_cli_md", "ws_gemini_md"), "gemini-cli", budget_entries, token_mode)
 
     inv = {
-        "os": platform.system(),
+        "os": get_os_name(),
         "target": "machine",
         "harnesses": list(parsed_harnesses),
         "workspace": ws_resolved_str,
@@ -891,7 +919,7 @@ def collect_hashes(
         )
 
     return {
-        "os": platform.system(),
+        "os": get_os_name(),
         "target": target_label,
         "file_count": len(files),
         "files": files,
@@ -1006,7 +1034,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     target_label = "machine"
     follow_root_links = False
     if args.target is not None and args.target.strip().lower() != "machine":
-        inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace)
+        inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace, include_budget=False)
         try:
             resolved = resolve_target(inv, args.target)
         except (ValueError, LookupError) as exc:

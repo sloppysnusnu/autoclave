@@ -48,13 +48,15 @@ from .bindings import (
 )
 
 
-def _collect_match_pattern_names(pat: ast.AST) -> set[str]:
+def _collect_match_pattern_names(pat: ast.AST, _depth: int = 0) -> set[str]:
+    if _depth > 32:
+        return set()
     names: set[str] = set()
     if hasattr(ast, "MatchAs") and isinstance(pat, ast.MatchAs):
         if isinstance(pat.name, str) and pat.name:
             names.add(pat.name)
         if pat.pattern is not None:
-            names.update(_collect_match_pattern_names(pat.pattern))
+            names.update(_collect_match_pattern_names(pat.pattern, _depth + 1))
     elif hasattr(ast, "MatchStar") and isinstance(pat, ast.MatchStar):
         if isinstance(pat.name, str) and pat.name:
             names.add(pat.name)
@@ -62,18 +64,18 @@ def _collect_match_pattern_names(pat: ast.AST) -> set[str]:
         if isinstance(pat.rest, str) and pat.rest:
             names.add(pat.rest)
         for p in pat.patterns:
-            names.update(_collect_match_pattern_names(p))
+            names.update(_collect_match_pattern_names(p, _depth + 1))
     elif hasattr(ast, "MatchSequence") and isinstance(pat, ast.MatchSequence):
         for p in pat.patterns:
-            names.update(_collect_match_pattern_names(p))
+            names.update(_collect_match_pattern_names(p, _depth + 1))
     elif hasattr(ast, "MatchClass") and isinstance(pat, ast.MatchClass):
         for p in pat.patterns:
-            names.update(_collect_match_pattern_names(p))
+            names.update(_collect_match_pattern_names(p, _depth + 1))
         for p in pat.kwd_patterns:
-            names.update(_collect_match_pattern_names(p))
+            names.update(_collect_match_pattern_names(p, _depth + 1))
     elif hasattr(ast, "MatchOr") and isinstance(pat, ast.MatchOr):
         for p in pat.patterns:
-            names.update(_collect_match_pattern_names(p))
+            names.update(_collect_match_pattern_names(p, _depth + 1))
     return names
 
 
@@ -99,7 +101,10 @@ def _check_ssl_attr_assign(
     val_node: ast.AST,
     lineno: int,
     sinks: list[str],
+    _depth: int = 0,
 ) -> None:
+    if _depth > 32:
+        return
     while isinstance(val_node, ast.NamedExpr):
         val_node = val_node.value
     if (
@@ -110,7 +115,7 @@ def _check_ssl_attr_assign(
         and not any(isinstance(e, ast.Starred) for e in val_node.elts)
     ):
         for st, sv in zip(tgt.elts, val_node.elts):
-            _check_ssl_attr_assign(state, st, sv, lineno, sinks)
+            _check_ssl_attr_assign(state, st, sv, lineno, sinks, _depth + 1)
         return
     if isinstance(tgt, ast.Attribute):
         _check_ssl_attr_name_val(state, tgt.attr, val_node, lineno, sinks)
@@ -173,6 +178,40 @@ def _check_call_sinks(
                 break
 
 
+_SINK_CHECK_MODS = frozenset({"builtins", "os", "asyncio", "ssl", "subprocess", "shelve", "yaml"})
+
+
+def _is_potential_sink_call(resolved_mod: str, resolved_attr: str) -> bool:
+    if not resolved_mod and not resolved_attr:
+        return False
+    mod_l = resolved_mod.lower()
+    if resolved_mod in _SINK_CHECK_MODS or mod_l in _PY_UNSAFE_DESER_MODS:
+        return True
+    return mod_l in _PY_HTTP_CALL_HINTS or resolved_attr.lower() in _PY_HTTP_CALL_HINTS
+
+
+def _call_args_have_named_expr(node: ast.Call, *, check_nested_calls: bool = False) -> bool:
+    """Return True if call args/keywords contain a NamedExpr (`:=`) (or nested Call when dict mutations matter)."""
+    stack: list[ast.AST] = []
+    for a in node.args:
+        if not isinstance(a, (ast.Constant, ast.Name)):
+            stack.append(a)
+    for kw in node.keywords:
+        v = kw.value
+        if not isinstance(v, (ast.Constant, ast.Name)):
+            stack.append(v)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.NamedExpr):
+            return True
+        if check_nested_calls and isinstance(cur, ast.Call):
+            return True
+        if isinstance(cur, ast.Lambda):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
 class _PythonSinkAnalyzer:
     def __init__(self) -> None:
         self.sinks: list[str] = []
@@ -199,13 +238,25 @@ class _PythonSinkAnalyzer:
         state: _ScopeState,
         deferred_fns: list[tuple[list[ast.AST], _ScopeState]],
     ) -> None:
+        if not any(branches):
+            return
         pre = state.copy()
         branch_states: list[_ScopeState] = []
+        dirty = False
         for b_stmts in branches:
-            state.restore(pre)
+            if not b_stmts:
+                branch_states.append(pre)
+                continue
+            if dirty:
+                state.restore(pre)
             for b_st in b_stmts:
                 self._scan_node(b_st, state, deferred_fns)
-            branch_states.append(state.copy())
+            if state == pre:
+                branch_states.append(pre)
+                dirty = False
+            else:
+                branch_states.append(state.copy())
+                dirty = True
         _merge_branch_states(state, pre.shadowed, branch_states)
 
     def _scan_func_def(
@@ -470,17 +521,26 @@ class _PythonSinkAnalyzer:
             lineno = getattr(node, "lineno", 0)
             self._scan_node(node.func, state, deferred_fns)
             resolved_mod, resolved_attr, bare_sink = _resolve_call_target(state, fn)
-            pre_arg_state = state.copy()
+            check_sinks = _is_potential_sink_call(resolved_mod, resolved_attr)
+            pre_arg_state: _ScopeState | None = None
+            if check_sinks and (node.args or node.keywords) and _call_args_have_named_expr(
+                node, check_nested_calls=True
+            ):
+                pre_arg_state = state.copy()
             for arg in node.args:
                 self._scan_node(arg, state, deferred_fns)
             for kw in node.keywords:
                 self._scan_node(kw.value, state, deferred_fns)
             if bare_sink is not None:
                 self.sinks.append(f"line {lineno}: bare {bare_sink}()")
-            sinks_before = len(self.sinks)
-            _check_call_sinks(pre_arg_state, node, resolved_mod, resolved_attr, lineno, self.sinks)
-            if len(self.sinks) == sinks_before:
-                _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)
+            if check_sinks:
+                if pre_arg_state is not None:
+                    sinks_before = len(self.sinks)
+                    _check_call_sinks(pre_arg_state, node, resolved_mod, resolved_attr, lineno, self.sinks)
+                    if len(self.sinks) == sinks_before:
+                        _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)
+                else:
+                    _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)
             _apply_dict_method_mutation(state, node, fn)
             return
 
@@ -492,45 +552,58 @@ class _PythonSinkAnalyzer:
             self._scan_node(node.iter, state, deferred_fns)
             self._scan_node(node.target, state, deferred_fns)
             pre_for = state.copy()
-            body_state = pre_for.copy()
+            body_state = state
             for_targets = _iter_target_names(node.target)
             if for_targets:
                 _shadow_names(body_state, for_targets)
             for st in node.body:
                 self._scan_node(st, body_state, deferred_fns)
-            orelse_state = pre_for.copy()
-            _merge_branch_states(orelse_state, pre_for.shadowed, [pre_for.copy(), body_state.copy()])
-            for st in node.orelse:
-                self._scan_node(st, orelse_state, deferred_fns)
-            _merge_branch_states(state, pre_for.shadowed, [body_state, orelse_state, pre_for.copy()])
+            if node.orelse:
+                body_snap = body_state.copy()
+                orelse_state = pre_for.copy()
+                _merge_branch_states(orelse_state, pre_for.shadowed, [pre_for, body_snap])
+                for st in node.orelse:
+                    self._scan_node(st, orelse_state, deferred_fns)
+                _merge_branch_states(state, pre_for.shadowed, [body_snap, orelse_state, pre_for])
+            else:
+                _merge_branch_states(state, pre_for.shadowed, [body_state, pre_for])
             return
         if isinstance(node, ast.While):
             self._scan_node(node.test, state, deferred_fns)
             pre_while = state.copy()
-            body_state = pre_while.copy()
+            body_state = state
             for st in node.body:
                 self._scan_node(st, body_state, deferred_fns)
-            orelse_state = pre_while.copy()
-            _merge_branch_states(orelse_state, pre_while.shadowed, [pre_while.copy(), body_state.copy()])
-            for st in node.orelse:
-                self._scan_node(st, orelse_state, deferred_fns)
-            _merge_branch_states(state, pre_while.shadowed, [body_state, orelse_state, pre_while.copy()])
+            if node.orelse:
+                body_snap = body_state.copy()
+                orelse_state = pre_while.copy()
+                _merge_branch_states(orelse_state, pre_while.shadowed, [pre_while, body_snap])
+                for st in node.orelse:
+                    self._scan_node(st, orelse_state, deferred_fns)
+                _merge_branch_states(state, pre_while.shadowed, [body_snap, orelse_state, pre_while])
+            else:
+                _merge_branch_states(state, pre_while.shadowed, [body_state, pre_while])
             return
         if isinstance(node, ast.Try) or (_TRY_STAR_CLS is not None and isinstance(node, _TRY_STAR_CLS)):
             pre_try = state.copy()
-            try_state = pre_try.copy()
+            try_state = state
             for st in node.body:
                 self._scan_node(st, try_state, deferred_fns)
+            try_snap = try_state.copy() if (node.orelse or node.handlers) else try_state
             # In Python, `else:` executes sequentially only after `try:` completes without exception
-            try_else_state = try_state.copy()
-            for st in node.orelse:
-                self._scan_node(st, try_else_state, deferred_fns)
+            if node.orelse:
+                try_else_state = try_snap.copy()
+                for st in node.orelse:
+                    self._scan_node(st, try_else_state, deferred_fns)
+            else:
+                try_else_state = try_snap
             branches_try: list[_ScopeState] = [try_else_state]
             # An exception can occur at any point inside `try:`, so handlers (and their type exprs)
             # may see pre-try OR try-body bindings.
             for h in node.handlers:
                 h_state = pre_try.copy()
-                _merge_branch_states(h_state, pre_try.shadowed, [pre_try.copy(), try_state.copy()])
+                if try_snap != pre_try:
+                    _merge_branch_states(h_state, pre_try.shadowed, [pre_try, try_snap])
                 if h.type is not None:
                     self._scan_node(h.type, h_state, deferred_fns)
                 if isinstance(h.name, str) and h.name:
@@ -540,11 +613,10 @@ class _PythonSinkAnalyzer:
                 branches_try.append(h_state)
             _merge_branch_states(state, pre_try.shadowed, branches_try)
             if node.finalbody:
-                fin_state = state.copy()
-                _merge_branch_states(fin_state, pre_try.shadowed, [pre_try.copy(), state.copy()])
+                if state != pre_try:
+                    _merge_branch_states(state, pre_try.shadowed, [pre_try, state.copy()])
                 for f_st in node.finalbody:
-                    self._scan_node(f_st, fin_state, deferred_fns)
-                state.restore(fin_state)
+                    self._scan_node(f_st, state, deferred_fns)
             return
         if _MATCH_CLS is not None and isinstance(node, _MATCH_CLS):
             self._scan_node(node.subject, state, deferred_fns)
@@ -606,16 +678,17 @@ class _PythonSinkAnalyzer:
             lineno = getattr(node, "lineno", 0)
             if len(node.targets) > 1:
                 pre_state = state.copy()
-                pending: list[tuple[ast.AST, _Binding | None]] = []
+                pending: list[tuple[ast.AST, _Binding | None, bool]] = []
                 for tgt in node.targets:
                     _check_ssl_attr_assign(pre_state, tgt, node.value, lineno, self.sinks)
                     if isinstance(tgt, ast.Name):
-                        pending.append((tgt, _compute_name_binding(pre_state, tgt.id, node.value)))
+                        is_ambig_rhs = _resolve_expr(pre_state, node.value).ambig_mod
+                        pending.append((tgt, _compute_name_binding(pre_state, tgt.id, node.value), is_ambig_rhs))
                     else:
-                        pending.append((tgt, None))
-                for tgt, bnd in pending:
+                        pending.append((tgt, None, False))
+                for tgt, bnd, is_ambig_rhs in pending:
                     if isinstance(tgt, ast.Name) and bnd is not None:
-                        _apply_name_binding(state, tgt.id, bnd)
+                        _apply_name_binding(state, tgt.id, bnd, ambig_mod=is_ambig_rhs)
                     else:
                         _assign_single(state, tgt, node.value, rhs_state=pre_state)
             else:

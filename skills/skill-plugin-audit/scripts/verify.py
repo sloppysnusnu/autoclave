@@ -310,13 +310,30 @@ def _skill_has_lint_findings(
 
     sdir_key = _norm_dir_key(sdir) if sdir else None
     pdir_key = _norm_dir_key(pdir) if pdir else None
-    sib_keys = [_norm_dir_key(sib) for sib in sibling_dirs]
+    sib_key_set = {_norm_dir_key(sib) for sib in sibling_dirs}
+
+    def _in_any_sib(key: str) -> bool:
+        if not sib_key_set:
+            return False
+        cur = key
+        while True:
+            if cur in sib_key_set:
+                return True
+            sep_idx = cur.rfind(os.sep)
+            if sep_idx <= 0:
+                return False
+            cur = cur[:sep_idx]
+
     for lp in lint_finding_paths:
         lp_key = _norm_dir_key(lp)
-        in_sib = bool(sib_keys) and any(lp_key == sk or lp_key.startswith(sk + os.sep) for sk in sib_keys)
-        if sdir_key and (lp_key == sdir_key or lp_key.startswith(sdir_key + os.sep)) and not (is_top_level_dir and in_sib):
+        in_sdir = bool(sdir_key and (lp_key == sdir_key or lp_key.startswith(sdir_key + os.sep)))
+        in_pdir = bool(pdir_key and (lp_key == pdir_key or lp_key.startswith(pdir_key + os.sep)))
+        if not in_sdir and not in_pdir:
+            continue
+        in_sib = _in_any_sib(lp_key)
+        if in_sdir and not (is_top_level_dir and in_sib):
             return True
-        if pdir_key and (lp_key == pdir_key or lp_key.startswith(pdir_key + os.sep)) and not in_sib:
+        if in_pdir and not in_sib:
             return True
     return False
 

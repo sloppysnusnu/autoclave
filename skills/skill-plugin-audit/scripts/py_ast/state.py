@@ -29,7 +29,7 @@ def _is_danger_sym(sym: tuple[str, str]) -> bool:
     return sym[0].lower() in _DANGER_MODS and sym[1] in _DANGER_ATTRS
 
 
-@dataclass
+@dataclass(slots=True)
 class _ScopeState:
     mods: dict[str, str] = field(default_factory=dict)
     sys_modules: dict[str, str] = field(default_factory=dict)
@@ -41,32 +41,41 @@ class _ScopeState:
 
     def copy(self) -> "_ScopeState":
         return _ScopeState(
-            mods=dict(self.mods),
-            sys_modules=dict(self.sys_modules),
-            syms=dict(self.syms),
-            consts={k: list(v) for k, v in self.consts.items()},
-            dicts={k: list(v) for k, v in self.dicts.items()},
-            shadowed=set(self.shadowed),
-            ambiguous_mods=set(self.ambiguous_mods),
+            mods=self.mods.copy() if self.mods else {},
+            sys_modules=self.sys_modules.copy() if self.sys_modules else {},
+            syms=self.syms.copy() if self.syms else {},
+            consts={k: v.copy() for k, v in self.consts.items()} if self.consts else {},
+            dicts={k: v.copy() for k, v in self.dicts.items()} if self.dicts else {},
+            shadowed=self.shadowed.copy() if self.shadowed else set(),
+            ambiguous_mods=self.ambiguous_mods.copy() if self.ambiguous_mods else set(),
         )
 
     def restore(self, snap: "_ScopeState") -> None:
         self.mods.clear()
-        self.mods.update(snap.mods)
+        if snap.mods:
+            self.mods.update(snap.mods)
         self.sys_modules.clear()
-        self.sys_modules.update(snap.sys_modules)
+        if snap.sys_modules:
+            self.sys_modules.update(snap.sys_modules)
         self.syms.clear()
-        self.syms.update(snap.syms)
+        if snap.syms:
+            self.syms.update(snap.syms)
         self.consts.clear()
-        self.consts.update({k: list(v) for k, v in snap.consts.items()})
+        if snap.consts:
+            self.consts.update({k: v.copy() for k, v in snap.consts.items()})
         self.dicts.clear()
-        self.dicts.update({k: list(v) for k, v in snap.dicts.items()})
+        if snap.dicts:
+            self.dicts.update({k: v.copy() for k, v in snap.dicts.items()})
         self.shadowed.clear()
-        self.shadowed.update(snap.shadowed)
+        if snap.shadowed:
+            self.shadowed.update(snap.shadowed)
         self.ambiguous_mods.clear()
-        self.ambiguous_mods.update(snap.ambiguous_mods)
+        if snap.ambiguous_mods:
+            self.ambiguous_mods.update(snap.ambiguous_mods)
 
     def merge_deferred_from(self, final_state: "_ScopeState") -> "_ScopeState":
+        if self == final_state:
+            return self.copy()
         merged = self.copy()
         # Intentionally preserves `self.shadowed` so later reassignments (e.g. `eval = print`)
         # do not silence earlier bare `eval()`/`exec()` calls in nested functions, while
@@ -158,6 +167,19 @@ def _merge_branch_states(
 ) -> None:
     if not branch_states:
         return
+    first = branch_states[0]
+    if len(branch_states) == 1 or all(bs is first or bs == first for bs in branch_states[1:]):
+        if target is not first:
+            target.restore(first)
+        keep_yaml_shadow = "yaml" not in target.mods and (
+            "yaml" in target.shadowed or target.mods.get("yaml") not in (None, "yaml")
+        )
+        if target.shadowed != pre_shadowed:
+            target.shadowed.clear()
+            target.shadowed.update(pre_shadowed)
+        if keep_yaml_shadow:
+            target.shadowed.add("yaml")
+        return
     out_c: dict[str, list[Any]] = {}
     out_c_seen: dict[str, set[tuple[type, Any]]] = {}
     out_d: dict[str, list[ast.AST]] = {}
@@ -229,8 +251,14 @@ def _merge_branch_states(
     target.sys_modules.update(out_sm)
     target.ambiguous_mods.clear()
     target.ambiguous_mods.update(out_ambig)
+    out_shadowed = set(pre_shadowed)
+    if "yaml" not in out_m and all(
+        "yaml" in bs.shadowed or (bs.mods.get("yaml") not in (None, "yaml"))
+        for bs in branch_states
+    ):
+        out_shadowed.add("yaml")
     target.shadowed.clear()
-    target.shadowed.update(pre_shadowed)
+    target.shadowed.update(out_shadowed)
 
 
 def _iter_scope_stmts(stmts: list[ast.AST]) -> Iterator[ast.AST]:
@@ -377,9 +405,9 @@ def _eval_bool_const(state: _ScopeState, val_node: ast.AST, _depth: int = 0) -> 
     if isinstance(val_node, ast.BoolOp):
         sets = [_eval_bool_const(state, v, _depth + 1) for v in val_node.values]
         if not sets or any(not s for s in sets):
-            if isinstance(val_node.op, ast.Or) and any(True in s for s in sets):
+            if isinstance(val_node.op, ast.Or) and any(s == {True} for s in sets):
                 return {True}
-            if isinstance(val_node.op, ast.And) and any(False in s for s in sets):
+            if isinstance(val_node.op, ast.And) and any(s == {False} for s in sets):
                 return {False}
             return set()
         if isinstance(val_node.op, ast.Or):
@@ -412,35 +440,41 @@ def _is_truthy_const(state: _ScopeState, val_node: ast.AST) -> bool:
     return True in _eval_bool_const(state, val_node)
 
 
-def _is_falsy_verify(state: _ScopeState, val_node: ast.AST) -> bool:
+def _is_falsy_verify(state: _ScopeState, val_node: ast.AST, _depth: int = 0) -> bool:
+    if _depth > 16:
+        return False
     if isinstance(val_node, ast.Constant):
         return isinstance(val_node.value, (bool, int, float)) and not val_node.value
     if isinstance(val_node, ast.Name) and val_node.id in state.consts:
         return any(isinstance(v, (bool, int, float)) and not v for v in state.consts[val_node.id])
     if isinstance(val_node, ast.NamedExpr):
-        return _is_falsy_verify(state, val_node.value)
+        return _is_falsy_verify(state, val_node.value, _depth + 1)
     if isinstance(val_node, ast.UnaryOp) and isinstance(val_node.op, ast.Not):
         return _is_truthy_const(state, val_node.operand)
     if isinstance(val_node, ast.BoolOp):
         if isinstance(val_node.op, ast.And):
-            return any(_is_falsy_verify(state, v) for v in val_node.values)
+            return any(_is_falsy_verify(state, v, _depth + 1) for v in val_node.values)
         if isinstance(val_node.op, ast.Or):
-            return any(_is_falsy_verify(state, v) for v in val_node.values)
+            if any(_eval_bool_const(state, v) == {True} for v in val_node.values):
+                return False
+            return any(_is_falsy_verify(state, v, _depth + 1) for v in val_node.values)
     if isinstance(val_node, ast.IfExp):
-        return _is_falsy_verify(state, val_node.body) or _is_falsy_verify(state, val_node.orelse)
+        return _is_falsy_verify(state, val_node.body, _depth + 1) or _is_falsy_verify(state, val_node.orelse, _depth + 1)
     if (
         isinstance(val_node, ast.Call)
         and isinstance(val_node.func, ast.Name)
         and val_node.func.id == "bool"
         and len(val_node.args) == 1
     ):
-        return _is_falsy_verify(state, val_node.args[0]) or (False in _eval_bool_const(state, val_node.args[0]))
+        return _is_falsy_verify(state, val_node.args[0], _depth + 1) or (False in _eval_bool_const(state, val_node.args[0]))
     return False
 
 
-def _is_ssl_cert_none(state: _ScopeState, val_node: ast.AST) -> bool:
+def _is_ssl_cert_none(state: _ScopeState, val_node: ast.AST, _depth: int = 0) -> bool:
+    if _depth > 16:
+        return False
     if isinstance(val_node, ast.NamedExpr):
-        return _is_ssl_cert_none(state, val_node.value)
+        return _is_ssl_cert_none(state, val_node.value, _depth + 1)
     if isinstance(val_node, ast.Attribute) and isinstance(val_node.value, ast.Name):
         name = val_node.value.id
         if name in state.mods:
@@ -491,7 +525,14 @@ def _eval_str_exprs(state: _ScopeState, expr: ast.AST, _depth: int = 0) -> list[
                     out_bo.append(sv)
         return out_bo[:16]
     if isinstance(expr, ast.IfExp):
-        return _eval_str_exprs(state, expr.body, _depth + 1) + _eval_str_exprs(state, expr.orelse, _depth + 1)
+        out_if: list[str] = []
+        for branch in (expr.body, expr.orelse):
+            for sv in _eval_str_exprs(state, branch, _depth + 1):
+                if sv not in out_if:
+                    out_if.append(sv)
+                    if len(out_if) >= 16:
+                        return out_if
+        return out_if
     if isinstance(expr, ast.NamedExpr):
         return _eval_str_exprs(state, expr.value, _depth + 1)
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -536,7 +577,19 @@ def _eval_str_exprs(state: _ScopeState, expr: ast.AST, _depth: int = 0) -> list[
                 subs = _eval_str_exprs(state, v.value, _depth + 1)
                 if not subs:
                     return []
-                acc = [p + sub for p in acc for sub in subs if len(p) + len(sub) <= _MAX_CONST_STR_LEN][:16]
+                next_acc: list[str] = []
+                for p in acc:
+                    for sub in subs:
+                        if len(p) + len(sub) > _MAX_CONST_STR_LEN:
+                            continue
+                        comb = p + sub
+                        if comb not in next_acc:
+                            next_acc.append(comb)
+                            if len(next_acc) >= 16:
+                                break
+                    if len(next_acc) >= 16:
+                        break
+                acc = next_acc
                 if not acc:
                     return []
             else:
@@ -571,17 +624,19 @@ def _shadow_names(state: _ScopeState, names: list[str]) -> None:
         state.shadowed.add(name)
 
 
-def _iter_target_names(node: ast.AST) -> list[str]:
+def _iter_target_names(node: ast.AST, _depth: int = 0) -> list[str]:
     """Collect bound variable names from an assignment/comprehension target AST."""
+    if _depth > 32:
+        return []
     if isinstance(node, ast.Name):
         return [node.id]
     if isinstance(node, (ast.Tuple, ast.List)):
         out: list[str] = []
         for elt in node.elts:
-            out.extend(_iter_target_names(elt))
+            out.extend(_iter_target_names(elt, _depth + 1))
         return out
     if isinstance(node, ast.Starred):
-        return _iter_target_names(node.value)
+        return _iter_target_names(node.value, _depth + 1)
     return []
 
 

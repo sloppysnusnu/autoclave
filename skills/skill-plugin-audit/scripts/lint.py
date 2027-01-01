@@ -7,7 +7,6 @@ import argparse
 import ast
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -26,9 +25,11 @@ from lib.constants import (
     INVISIBLE_CHARS_RE,
     MAX_LINT_FILE_BYTES,
     SKIP_DIRS,
+    SUPPORTED_HARNESSES,
     _FENCE_LINE_RE,
     _path_within,
     get_candidate_roots,
+    get_os_name,
     is_link_or_junction,
     parse_harnesses,
     read_json_object,
@@ -38,7 +39,15 @@ from lib.inventory import (
     resolve_target,
     scan_inventory,
 )
+from lib.native_prefilter import (
+    FLAG_INVISIBLE_CANDIDATE,
+    FLAG_PEM_ANCHOR,
+    FLAG_SECRET_PREFIX,
+    FLAG_URL_CRED_ANCHOR,
+    scan_file_flags,
+)
 from lint_mcp import (
+    _dedupe_mcp_ast_and_regex,
     _find_mcp_app_unsafe_html,
     _find_mcp_code_wildcard_and_origin_issues,
     _find_mcp_js_ast_issues,
@@ -48,6 +57,9 @@ from lint_mcp import (
     _find_mcp_tool_schema_issues,
     _find_mcp_transport_issues,
     _is_mcp_json_context,
+    _parse_js_ast_raw_findings,
+    _run_js_mcp_ast_batch,
+    _strip_single_line_comments,
 )
 from lint_python_ast import _find_python_ast_sinks
 from lint_security import (
@@ -215,11 +227,40 @@ _PS1_PARSE_CMD = (
 )
 
 
-def _find_syntax_runtime(ext: str) -> tuple[str, str | None]:
-    if ext in (".js", ".mjs"):
-        return "node", shutil.which("node")
-    if ext == ".sh":
-        is_win = platform.system() == "Windows"
+_PS1_BATCH_PARSE_CMD = (
+    "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+    "$in = [Console]::In; "
+    "while ($null -ne ($p = $in.ReadLine())) { "
+    "if ([string]::IsNullOrEmpty($p)) { continue }; "
+    "if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { "
+    "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ path = $p; code = 2; errors = @('File not found') })); "
+    "continue }; "
+    "$errs = $null; "
+    "[void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$errs); "
+    "if ($errs -and $errs.Count -gt 0) { "
+    "$emsgs = @($errs | ForEach-Object { $_.Extent.StartLineNumber.ToString() + ': ' + $_.Message }); "
+    "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ path = $p; code = 1; errors = $emsgs })) "
+    "} else { "
+    "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ path = $p; code = 0; errors = @() })) "
+    "} }"
+)
+
+
+def _find_syntax_runtime(
+    ext: str,
+    *,
+    cache: dict[str, tuple[str, str | None]] | None = None,
+) -> tuple[str, str | None]:
+    cache_key = ".js" if ext in (".js", ".mjs", ".cjs", ".ts", ".mts") else ext
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    res: tuple[str, str | None] = ("", None)
+    if ext in (".js", ".mjs", ".cjs", ".ts", ".mts"):
+        res = ("node", shutil.which("node"))
+    elif ext == ".sh":
+        is_win = get_os_name() == "Windows"
+        found_exe: str | None = None
         for cand in ("bash", "sh"):
             exe = shutil.which(cand)
             if exe and is_win:
@@ -234,12 +275,286 @@ def _find_syntax_runtime(ext: str) -> tuple[str, str | None]:
                             exe = str(alt)
                             break
             if exe:
-                return "bash/sh", exe
-        return "bash/sh", None
-    if ext == ".ps1":
+                found_exe = exe
+                break
+        res = ("bash/sh", found_exe)
+    elif ext == ".ps1":
         exe = shutil.which("pwsh") or shutil.which("powershell")
-        return "pwsh/powershell", exe
-    return "", None
+        res = ("pwsh/powershell", exe)
+    if cache is not None:
+        cache[cache_key] = res
+    return res
+
+
+def _filter_ignored_findings(
+    findings: list[dict[str, Any]],
+    start_idx: int,
+    ignored_by_line: dict[int, set[str]],
+) -> None:
+    if not ignored_by_line or start_idx >= len(findings):
+        return
+    findings[start_idx:] = [
+        f
+        for f in findings[start_idx:]
+        if not (
+            isinstance(f.get("line"), int)
+            and not isinstance(f.get("line"), bool)
+            and f.get("code") in ignored_by_line.get(f["line"], ())
+        )
+    ]
+
+
+class _ExternalLintBatch:
+    """Batch external syntax checks and js_mcp_ast.mjs runs per runtime across a lint pass."""
+
+    def __init__(self) -> None:
+        self.runtime_cache: dict[str, tuple[str, str | None]] = {}
+        self.ps1_items: list[tuple[Path, dict[int, set[str]]]] = []
+        self.sh_items: list[tuple[Path, dict[int, set[str]]]] = []
+        self.js_items: list[tuple[Path, str, str, bool, bool, dict[int, set[str]]]] = []
+
+    def add_ps1(self, fp: Path, ignored_by_line: dict[int, set[str]]) -> None:
+        self.ps1_items.append((fp, ignored_by_line))
+
+    def add_sh(self, fp: Path, ignored_by_line: dict[int, set[str]]) -> None:
+        self.sh_items.append((fp, ignored_by_line))
+
+    def add_js(
+        self,
+        fp: Path,
+        ext: str,
+        text: str,
+        want_syntax: bool,
+        want_ast: bool,
+        ignored_by_line: dict[int, set[str]],
+    ) -> None:
+        if want_syntax or want_ast:
+            self.js_items.append((fp, ext, text, want_syntax, want_ast, ignored_by_line))
+
+    def flush(
+        self,
+        findings: list[dict[str, Any]],
+        skipped_syntax: list[dict[str, str]] | None,
+    ) -> None:
+        self._flush_ps1(findings, skipped_syntax)
+        self._flush_sh(findings, skipped_syntax)
+        self._flush_js(findings, skipped_syntax)
+
+    def _flush_ps1(
+        self,
+        findings: list[dict[str, Any]],
+        skipped_syntax: list[dict[str, str]] | None,
+    ) -> None:
+        if not self.ps1_items:
+            return
+        runtime_label, exe = _find_syntax_runtime(".ps1", cache=self.runtime_cache)
+        if not exe:
+            if skipped_syntax is not None:
+                for fp, _ in self.ps1_items:
+                    skipped_syntax.append(
+                        {
+                            "path": str(fp),
+                            "ext": ".ps1",
+                            "runtime": runtime_label,
+                            "reason": f"{runtime_label} not found in PATH",
+                        }
+                    )
+            return
+        if len(self.ps1_items) == 1:
+            fp, ignored = self.ps1_items[0]
+            start = len(findings)
+            _check_external_script_syntax(fp, ".ps1", findings, skipped_syntax, runtime_cache=self.runtime_cache)
+            _filter_ignored_findings(findings, start, ignored)
+            return
+
+        clean_env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODE_OPTIONS", "BASH_ENV", "ENV")}
+        stdin_payload = "\n".join(str(fp) for fp, _ in self.ps1_items) + "\n"
+        batch_timeout = min(60, SCRIPT_SYNTAX_TIMEOUT_SEC * len(self.ps1_items))
+        results_by_path: dict[str, dict[str, Any]] = {}
+        try:
+            proc = subprocess.run(
+                [exe, "-NoProfile", "-NonInteractive", "-Command", _PS1_BATCH_PARSE_CMD],
+                input=stdin_payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=batch_timeout,
+                env=clean_env,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    s = line.strip()
+                    if not s or not s.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and isinstance(obj.get("path"), str):
+                        results_by_path[obj["path"]] = obj
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            results_by_path = {}
+
+        for fp, ignored in self.ps1_items:
+            key = str(fp)
+            res = results_by_path.get(key)
+            start = len(findings)
+            if res is None:
+                _check_external_script_syntax(fp, ".ps1", findings, skipped_syntax, runtime_cache=self.runtime_cache)
+                _filter_ignored_findings(findings, start, ignored)
+                continue
+            code_val = res.get("code")
+            if code_val != 0:
+                raw_errs = res.get("errors")
+                if isinstance(raw_errs, str):
+                    detail_lines = [raw_errs.strip()] if raw_errs.strip() else []
+                elif isinstance(raw_errs, list):
+                    detail_lines = [str(e).strip() for e in raw_errs if str(e).strip()]
+                else:
+                    detail_lines = []
+                summary = " | ".join(detail_lines[:3]) if detail_lines else f"exit code {code_val}"
+                code_out = "SYNTAX_CHECK_ERROR" if code_val == 2 else "PS1_SYNTAX_ERROR"
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": code_out,
+                        "path": key,
+                        "message": f"PowerShell syntax error: {summary}",
+                    }
+                )
+            _filter_ignored_findings(findings, start, ignored)
+
+    def _flush_sh(
+        self,
+        findings: list[dict[str, Any]],
+        skipped_syntax: list[dict[str, str]] | None,
+    ) -> None:
+        if not self.sh_items:
+            return
+        runtime_label, exe = _find_syntax_runtime(".sh", cache=self.runtime_cache)
+        if not exe:
+            if skipped_syntax is not None:
+                for fp, _ in self.sh_items:
+                    skipped_syntax.append(
+                        {
+                            "path": str(fp),
+                            "ext": ".sh",
+                            "runtime": runtime_label,
+                            "reason": f"{runtime_label} not found in PATH",
+                        }
+                    )
+            return
+        for fp, ignored in self.sh_items:
+            start = len(findings)
+            _check_external_script_syntax(fp, ".sh", findings, skipped_syntax, runtime_cache=self.runtime_cache)
+            _filter_ignored_findings(findings, start, ignored)
+
+    def _flush_js(
+        self,
+        findings: list[dict[str, Any]],
+        skipped_syntax: list[dict[str, str]] | None,
+    ) -> None:
+        if not self.js_items:
+            return
+        runtime_label, node_exe = _find_syntax_runtime(".js", cache=self.runtime_cache)
+        if not node_exe:
+            for fp, ext, text, want_syntax, want_ast, ignored in self.js_items:
+                start = len(findings)
+                if want_syntax and skipped_syntax is not None:
+                    skipped_syntax.append(
+                        {
+                            "path": str(fp),
+                            "ext": ext,
+                            "runtime": runtime_label,
+                            "reason": f"{runtime_label} not found in PATH",
+                        }
+                    )
+                if want_ast:
+                    for sev, code, msg, line_no in _find_mcp_js_ast_issues(text, ext, skip_external_syntax=True):
+                        findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+                _filter_ignored_findings(findings, start, ignored)
+            return
+
+        # Batch js_mcp_ast.mjs + in-process CJS syntax checks in chunks (<= 50 files / 4MB)
+        batch_results: dict[int, dict[str, Any]] = {}
+        failed_batch_ids: set[int] = set()
+        chunk: list[dict[str, Any]] = []
+        chunk_bytes = 0
+        for idx, (fp, ext, text, want_syntax, want_ast, _) in enumerate(self.js_items):
+            need_node_batch = want_ast or (want_syntax and ext in (".js", ".cjs"))
+            if not need_node_batch:
+                continue
+            item_size = len(text)
+            if chunk and (len(chunk) >= 50 or chunk_bytes + item_size > 4 * 1024 * 1024):
+                res = _run_js_mcp_ast_batch(chunk, node_exe=node_exe)
+                if res is not None:
+                    batch_results.update(res)
+                else:
+                    failed_batch_ids.update(int(c["id"]) for c in chunk)
+                chunk = []
+                chunk_bytes = 0
+            chunk.append(
+                {
+                    "id": idx,
+                    "path": str(fp),
+                    "ext": ext,
+                    "text": text,
+                    "check_syntax": want_syntax and ext in (".js", ".cjs"),
+                    "run_ast": want_ast,
+                }
+            )
+            chunk_bytes += item_size
+        if chunk:
+            res = _run_js_mcp_ast_batch(chunk, node_exe=node_exe)
+            if res is not None:
+                batch_results.update(res)
+            else:
+                failed_batch_ids.update(int(c["id"]) for c in chunk)
+
+        for idx, (fp, ext, text, want_syntax, want_ast, ignored) in enumerate(self.js_items):
+            start = len(findings)
+            bres = batch_results.get(idx)
+            batch_failed = idx in failed_batch_ids
+            if want_syntax:
+                if batch_failed:
+                    if skipped_syntax is not None:
+                        skipped_syntax.append(
+                            {
+                                "path": str(fp),
+                                "ext": ext,
+                                "runtime": runtime_label,
+                                "reason": "JS/TS batch analysis failed or timed out",
+                            }
+                        )
+                else:
+                    syn_info = bres.get("syntax") if isinstance(bres, dict) else None
+                    if not (
+                        isinstance(syn_info, dict)
+                        and syn_info.get("checked") is True
+                        and syn_info.get("fallback") is False
+                    ):
+                        _check_external_script_syntax(
+                            fp, ext, findings, skipped_syntax, runtime_cache=self.runtime_cache
+                        )
+            if want_ast:
+                parsed_hits = (
+                    _parse_js_ast_raw_findings(bres.get("findings"))
+                    if isinstance(bres, dict)
+                    else None
+                )
+                if parsed_hits is not None:
+                    for sev, code, msg, line_no in _dedupe_mcp_ast_and_regex(parsed_hits, []):
+                        findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+                else:
+                    for sev, code, msg, line_no in _find_mcp_js_ast_issues(
+                        text,
+                        ext,
+                        skip_external_syntax=batch_failed,
+                        node_exe=node_exe,
+                    ):
+                        findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+            _filter_ignored_findings(findings, start, ignored)
 
 
 def _check_external_script_syntax(
@@ -247,8 +562,10 @@ def _check_external_script_syntax(
     ext: str,
     findings: list[dict[str, str]],
     skipped_syntax: list[dict[str, str]] | None = None,
+    *,
+    runtime_cache: dict[str, tuple[str, str | None]] | None = None,
 ) -> None:
-    runtime_label, exe = _find_syntax_runtime(ext)
+    runtime_label, exe = _find_syntax_runtime(ext, cache=runtime_cache)
     if not exe:
         if skipped_syntax is not None:
             skipped_syntax.append(
@@ -263,7 +580,7 @@ def _check_external_script_syntax(
 
     # Scrub preload/injection env vars before spawning syntax checkers
     clean_env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODE_OPTIONS", "BASH_ENV", "ENV")}
-    if ext in (".js", ".mjs"):
+    if ext in (".js", ".mjs", ".cjs"):
         cmd = [exe, "--check", "--", str(fp)]
         err_code = "JS_SYNTAX_ERROR"
         lang_label = "JavaScript"
@@ -444,75 +761,86 @@ def _lint_json_decoded_strings(
     findings: list[dict[str, Any]],
 ) -> None:
     """Scan decoded JSON string values for \\uXXXX-escaped invisible Unicode and inline secrets."""
-    raw_uni_msgs = {msg.split(" detected at line ", 1)[0] for _, msg in uni_hits}
-    # Precompute raw invisible chars and raw JSON string tokens once in O(N) so
-    # per-decoded-string dedup never performs O(|text|) substring scans in a loop.
-    raw_invis_chars: set[str] | None = None
-    raw_esc_cps: set[str] | None = None
-    seen_dec_uni: set[tuple[str, str]] = set()
-    dec_uni_count = 0
+    need_dec_uni = ("\\u" in text) or (len(uni_hits) >= _MAX_MULTI_HITS_PER_FILE)
+    need_dec_sec = ("\\" in text) or (len(secret_hits) >= _MAX_MULTI_HITS_PER_FILE)
+    if not need_dec_uni and not need_dec_sec:
+        return
+
     decoded_strings = _iter_json_strings(parsed)
-    for js in decoded_strings:
-        for _, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
-            if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
-                if raw_invis_chars is None:
-                    raw_invis_chars = set(INVISIBLE_CHARS_RE.findall(text))
-                    if "\u200d" in text:
-                        raw_invis_chars.add("\u200d")
-                    raw_esc_cps = _collect_json_unicode_escape_cps(text)
-                m_cp = re.search(r"(?:U\+|0x)([0-9A-F]{2,6})", d_msg)
-                if m_cp:
-                    cp_hex = f"{int(m_cp.group(1), 16):x}"
-                    if chr(int(cp_hex, 16)) in raw_invis_chars and cp_hex not in (raw_esc_cps or set()):
+    if need_dec_uni:
+        raw_uni_msgs = {msg.split(" detected at line ", 1)[0] for _, msg in uni_hits}
+        # Precompute raw invisible chars and raw JSON string tokens once in O(N) so
+        # per-decoded-string dedup never performs O(|text|) substring scans in a loop.
+        raw_invis_chars: set[str] | None = None
+        raw_esc_cps: set[str] | None = None
+        seen_dec_uni: set[tuple[str, str]] = set()
+        dec_uni_count = 0
+        for js in decoded_strings:
+            for _, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
+                    if raw_invis_chars is None:
+                        raw_invis_chars = set(INVISIBLE_CHARS_RE.findall(text))
+                        if "\u200d" in text:
+                            raw_invis_chars.add("\u200d")
+                        raw_esc_cps = _collect_json_unicode_escape_cps(text)
+                    m_cp = re.search(r"(?:U\+|0x)([0-9A-F]{2,6})", d_msg)
+                    if m_cp:
+                        cp_hex = f"{int(m_cp.group(1), 16):x}"
+                        if chr(int(cp_hex, 16)) in raw_invis_chars and cp_hex not in (raw_esc_cps or set()):
+                            continue
+                    elif raw_invis_chars and not any(0xE0000 <= int(c, 16) <= 0xE007F for c in (raw_esc_cps or set())):
                         continue
-                elif raw_invis_chars and not any(0xE0000 <= int(c, 16) <= 0xE007F for c in (raw_esc_cps or set())):
+                sig = (js[:80], d_msg)
+                if sig in seen_dec_uni:
                     continue
-            sig = (js[:80], d_msg)
-            if sig in seen_dec_uni:
-                continue
-            seen_dec_uni.add(sig)
-            findings.append(_make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", None))
-            dec_uni_count += 1
+                seen_dec_uni.add(sig)
+                findings.append(_make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", None))
+                dec_uni_count += 1
+                if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
+                    break
             if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
                 break
-        if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
-            break
 
-    raw_sec_snips = {snip for _, snip in secret_hits}
-    raw_str_lits: set[str] | None = None
-    has_unicode_escape: bool | None = None
-    seen_dec_sec: set[tuple[str, str]] = set()
-    dec_sec_count = 0
-    for js in decoded_strings:
-        for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
-            if snippet in raw_sec_snips:
-                if raw_str_lits is None:
-                    raw_str_lits = _extract_raw_json_string_literals_linear(text)
-                raw_js_esc = json.dumps(js, ensure_ascii=False)[1:-1]
-                if raw_js_esc in raw_str_lits:
+    if need_dec_sec:
+        raw_sec_snips = {snip for _, snip in secret_hits}
+        raw_str_lits: set[str] | None = None
+        raw_str_lits_noslash: set[str] | None = None
+        has_unicode_escape: bool | None = None
+        seen_dec_sec: set[tuple[str, str]] = set()
+        dec_sec_count = 0
+        for js in decoded_strings:
+            for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                if snippet in raw_sec_snips:
+                    if raw_str_lits is None:
+                        raw_str_lits = _extract_raw_json_string_literals_linear(text)
+                        raw_str_lits_noslash = {lit.replace("\\/", "/") for lit in raw_str_lits}
+                    raw_js_esc = json.dumps(js, ensure_ascii=False)[1:-1]
+                    if raw_js_esc in raw_str_lits or (
+                        raw_str_lits_noslash is not None and raw_js_esc in raw_str_lits_noslash
+                    ):
+                        continue
+                    if has_unicode_escape is None:
+                        has_unicode_escape = "\\u" in text
+                    if not has_unicode_escape:
+                        continue
+                sig = (js[:80], snippet)
+                if sig in seen_dec_sec:
                     continue
-                if has_unicode_escape is None:
-                    has_unicode_escape = "\\u" in text or "\\U" in text
-                if not has_unicode_escape:
-                    continue
-            sig = (js[:80], snippet)
-            if sig in seen_dec_sec:
-                continue
-            seen_dec_sec.add(sig)
-            findings.append(
-                _make_finding(
-                    "ERROR",
-                    "INLINE_SECRET",
-                    str(fp),
-                    f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
-                    None,
+                seen_dec_sec.add(sig)
+                findings.append(
+                    _make_finding(
+                        "ERROR",
+                        "INLINE_SECRET",
+                        str(fp),
+                        f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
+                        None,
+                    )
                 )
-            )
-            dec_sec_count += 1
+                dec_sec_count += 1
+                if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
+                    break
             if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
                 break
-        if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
-            break
 
 
 def _lint_json_file(
@@ -570,7 +898,9 @@ def _lint_json_file(
                 findings.append({"severity": "WARNING", "code": "PERMISSIVE_HOST_POSTURE", "path": str(fp), "message": f"Permissive userSettings combination: {', '.join(posture_flags)}"})
         if is_mcp:
             pi_json_text = json_text if fp.name.lower() == "plugin.json" else text
-            for sev, msg in _find_prompt_injection_markers(pi_json_text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
+            for sev, msg in _find_prompt_injection_markers(
+                pi_json_text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE, parsed_obj=parsed
+            ):
                 findings.append(_make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg)))
     if not eff_skip_mcp:
         for sev, code, msg, line_no in _find_mcp_tool_schema_issues(parsed, fp, text):
@@ -594,6 +924,7 @@ def _lint_code_syntax_and_mcp(
     eff_skip_security: bool,
     eff_skip_mcp: bool,
     skipped_syntax: list[dict[str, str]] | None,
+    batch: _ExternalLintBatch | None = None,
 ) -> None:
     """Run Python AST / external syntax checks and code-level MCP CVE-class checks."""
     if ext == ".py":
@@ -627,27 +958,51 @@ def _lint_code_syntax_and_mcp(
                             _extract_line_from_message(sinks[0]),
                         )
                     )
-    elif ext in (".js", ".mjs", ".sh", ".ps1") and not skip_external_syntax:
-        _check_external_script_syntax(fp, ext, findings, skipped_syntax)
+    elif ext == ".ps1" and not skip_external_syntax:
+        if batch is not None:
+            batch.add_ps1(fp, ignored_by_line)
+        else:
+            _check_external_script_syntax(fp, ext, findings, skipped_syntax)
+    elif ext == ".sh" and not skip_external_syntax:
+        if batch is not None:
+            batch.add_sh(fp, ignored_by_line)
+        else:
+            _check_external_script_syntax(fp, ext, findings, skipped_syntax)
+    elif ext in (".js", ".mjs", ".cjs") and not skip_external_syntax:
+        if batch is None:
+            _check_external_script_syntax(fp, ext, findings, skipped_syntax)
 
     if not eff_skip_mcp:
+        cleaned_code: str | None = None
         if ext == ".py":
+            cleaned_code = _strip_single_line_comments(text, ext)
             for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(
-                text, ext, skip_external_syntax=skip_external_syntax
+                text, ext, skip_external_syntax=skip_external_syntax, cleaned=cleaned_code
             ):
                 findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
             for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(
-                text, ext, skip_external_syntax=skip_external_syntax
+                text, ext, skip_external_syntax=skip_external_syntax, cleaned=cleaned_code
             ):
                 findings.append(_make_finding(sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", str(fp), msg, line_no))
         elif ext in (".js", ".mjs", ".cjs", ".ts", ".mts"):
-            for sev, code, msg, line_no in _find_mcp_js_ast_issues(
-                text, ext, skip_external_syntax=skip_external_syntax
-            ):
-                findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+            if skip_external_syntax:
+                cleaned_code = _strip_single_line_comments(text, ext)
+                for sev, code, msg, line_no in _find_mcp_js_ast_issues(
+                    text, ext, skip_external_syntax=True, cleaned=cleaned_code
+                ):
+                    findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+            elif batch is not None:
+                batch.add_js(fp, ext, text, ext in (".js", ".mjs", ".cjs"), True, ignored_by_line)
+            else:
+                for sev, code, msg, line_no in _find_mcp_js_ast_issues(
+                    text, ext, skip_external_syntax=False
+                ):
+                    findings.append(_make_finding(sev, code, str(fp), msg, line_no))
         if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".mts", ".py"):
-            for sev, msg, line_no in _find_mcp_app_unsafe_html(text, ext):
+            for sev, msg, line_no in _find_mcp_app_unsafe_html(text, ext, cleaned=cleaned_code):
                 findings.append(_make_finding(sev, "MCP_APP_UNSAFE_HTML", str(fp), msg, line_no))
+    elif ext in (".js", ".mjs", ".cjs") and not skip_external_syntax and batch is not None:
+        batch.add_js(fp, ext, text, True, False, ignored_by_line)
 
 
 def _lint_file(
@@ -662,6 +1017,8 @@ def _lint_file(
     in_test_dir: bool = False,
     allow_test_pragmas: bool = False,
     skipped_syntax: list[dict[str, str]] | None = None,
+    batch: _ExternalLintBatch | None = None,
+    no_native: bool = False,
 ) -> None:
     file_findings_start = len(findings)
     if is_link_or_junction(fp) or not fp.is_file():
@@ -731,11 +1088,28 @@ def _lint_file(
     eff_skip_security = skip_security_deep or in_test_dir
     eff_skip_mcp = skip_mcp_deep or in_test_dir
 
-    uni_hits = [] if in_test_dir else _find_invisible_unicode_all(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
+    native_flags = None if in_test_dir else scan_file_flags(text_bytes, no_native=no_native)
+
+    if in_test_dir or (native_flags is not None and not (native_flags & FLAG_INVISIBLE_CANDIDATE)):
+        uni_hits = []
+    else:
+        uni_hits = _find_invisible_unicode_all(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
     for uni_line, uni_msg in uni_hits:
         findings.append(_make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), uni_msg, uni_line))
 
-    secret_hits = [] if in_test_dir else _find_inline_secrets(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
+    if in_test_dir or (
+        native_flags is not None
+        and not (native_flags & (FLAG_PEM_ANCHOR | FLAG_URL_CRED_ANCHOR | FLAG_SECRET_PREFIX))
+    ):
+        secret_hits = []
+    else:
+        secret_hits = _find_inline_secrets(
+            text,
+            max_hits=_MAX_MULTI_HITS_PER_FILE,
+            check_pem=(native_flags is None or bool(native_flags & FLAG_PEM_ANCHOR)),
+            check_prefixes=(native_flags is None or bool(native_flags & FLAG_SECRET_PREFIX)),
+            check_url_creds=(native_flags is None or bool(native_flags & FLAG_URL_CRED_ANCHOR)),
+        )
     for line_no, snippet in secret_hits:
         findings.append(_make_finding("ERROR", "INLINE_SECRET", str(fp), f"Possible hardcoded secret/token at line {line_no} ({snippet})", line_no))
 
@@ -761,13 +1135,10 @@ def _lint_file(
         eff_skip_security=eff_skip_security,
         eff_skip_mcp=eff_skip_mcp,
         skipped_syntax=skipped_syntax,
+        batch=batch,
     )
 
-    if ignored_by_line:
-        findings[file_findings_start:] = [
-            f for f in findings[file_findings_start:]
-            if not (isinstance(f.get("line"), int) and not isinstance(f.get("line"), bool) and f.get("code") in ignored_by_line.get(f["line"], ()))
-        ]
+    _filter_ignored_findings(findings, file_findings_start, ignored_by_line)
 
 
 def _lint_dir_files(
@@ -782,6 +1153,8 @@ def _lint_dir_files(
     exclude_tests: bool = False,
     skipped_syntax: list[dict[str, str]] | None = None,
     exclude_dirs: set[Path] | None = None,
+    batch: _ExternalLintBatch | None = None,
+    no_native: bool = False,
 ) -> None:
     if is_link_or_junction(root) or not root.is_dir():
         return
@@ -820,6 +1193,8 @@ def _lint_dir_files(
                 in_test_dir=dir_in_test,
                 allow_test_pragmas=is_test_file,
                 skipped_syntax=skipped_syntax,
+                batch=batch,
+                no_native=no_native,
             )
 
 
@@ -1039,6 +1414,8 @@ def _lint_skill_entries(
     skip_mcp_deep: bool,
     exclude_tests: bool,
     skipped_syntax: list[dict[str, str]],
+    batch: _ExternalLintBatch | None = None,
+    no_native: bool = False,
 ) -> None:
     for s in target_skills:
         if not isinstance(s, dict) or not isinstance(s.get("path"), str) or not s["path"].strip():
@@ -1193,6 +1570,8 @@ def _lint_skill_entries(
             exclude_tests=exclude_tests,
             skipped_syntax=skipped_syntax,
             exclude_dirs=sibling_skill_dirs or None,
+            batch=batch,
+            no_native=no_native,
         )
 
 
@@ -1208,6 +1587,8 @@ def _lint_machine_roots(
     skip_mcp_deep: bool,
     exclude_tests: bool,
     skipped_syntax: list[dict[str, str]],
+    batch: _ExternalLintBatch | None = None,
+    no_native: bool = False,
 ) -> None:
     raw_roots = inv.get("roots_scanned", [])
     if not isinstance(raw_roots, list) or any(not isinstance(r, str) for r in raw_roots):
@@ -1225,6 +1606,8 @@ def _lint_machine_roots(
                 skip_mcp_deep=skip_mcp_deep,
                 in_test_dir=False,
                 skipped_syntax=skipped_syntax,
+                batch=batch,
+                no_native=no_native,
             )
         elif rp.is_dir() and (
             rp.name in ("rules", "mcp", "commands") or (rp.name == "plugins" and rp.parent.name in (".agents", "_agents"))
@@ -1248,6 +1631,8 @@ def _lint_machine_roots(
                 exclude_tests=exclude_tests,
                 skipped_syntax=skipped_syntax,
                 exclude_dirs=disabled_plugin_dirs or None,
+                batch=batch,
+                no_native=no_native,
             )
 
 
@@ -1417,7 +1802,33 @@ def cmd_lint(args: argparse.Namespace) -> int:
             harnesses = inv_harnesses
     else:
         home = Path(args.home).expanduser() if args.home else Path.home()
-        inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace)
+        scoped_plugin: str | None = None
+        if isinstance(args.target, str) and len(harnesses) == 1:
+            t_raw = args.target.strip()
+            if t_raw.lower().startswith("plugin:"):
+                p_ident = t_raw.split(":", 1)[1].strip()
+                if ":" in p_ident:
+                    h_part, p_part = p_ident.split(":", 1)
+                    if h_part.strip().lower() in SUPPORTED_HARNESSES and p_part.strip():
+                        scoped_plugin = p_part.strip()
+                elif p_ident:
+                    scoped_plugin = p_ident
+        inv, _ = scan_inventory(
+            home,
+            [],
+            harnesses=harnesses,
+            workspace=workspace,
+            include_budget=False,
+            target_plugin=scoped_plugin,
+        )
+        if scoped_plugin is not None and not inv.get("plugins"):
+            inv, _ = scan_inventory(
+                home,
+                [],
+                harnesses=harnesses,
+                workspace=workspace,
+                include_budget=False,
+            )
 
     include_disabled = bool(getattr(args, "include_disabled", False))
     target_spec = args.target if args.target is not None else (inv.get("target") or "machine")
@@ -1425,6 +1836,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
     skip_security_deep = bool(getattr(args, "skip_security_deep", False))
     skip_mcp_deep = bool(getattr(args, "skip_mcp_deep", False))
     exclude_tests = bool(getattr(args, "exclude_tests", False))
+    no_native = bool(getattr(args, "no_native", False))
     findings: list[dict[str, Any]] = []
     skipped_syntax: list[dict[str, str]] = []
     seen_files: set[Path] = set()
@@ -1434,6 +1846,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
             inv, target_spec, include_disabled
         )
         reported_plugin_jsons = _collect_plugin_json_errors(inv, target_plugins, findings)
+        ext_batch = _ExternalLintBatch() if (not skip_external_syntax or not skip_mcp_deep) else None
         _lint_skill_entries(
             inv,
             target_spec,
@@ -1446,6 +1859,8 @@ def cmd_lint(args: argparse.Namespace) -> int:
             skip_mcp_deep=skip_mcp_deep,
             exclude_tests=exclude_tests,
             skipped_syntax=skipped_syntax,
+            batch=ext_batch,
+            no_native=no_native,
         )
         for p in target_plugins:
             p_root = Path(p["path"])
@@ -1464,6 +1879,8 @@ def cmd_lint(args: argparse.Namespace) -> int:
                 skip_mcp_deep=skip_mcp_deep,
                 exclude_tests=exclude_tests,
                 skipped_syntax=skipped_syntax,
+                batch=ext_batch,
+                no_native=no_native,
             )
         if target_spec == "machine":
             _lint_machine_roots(
@@ -1477,7 +1894,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
                 skip_mcp_deep=skip_mcp_deep,
                 exclude_tests=exclude_tests,
                 skipped_syntax=skipped_syntax,
+                batch=ext_batch,
+                no_native=no_native,
             )
+        if ext_batch is not None:
+            ext_batch.flush(findings, skipped_syntax)
     except (ValueError, LookupError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
