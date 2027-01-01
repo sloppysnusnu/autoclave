@@ -29,7 +29,7 @@ autoclave-optimize prepare --help
 
 ### Sample `autoclave lint` Output
 
-`autoclave lint` prints JSON to stdout (or writes it with `--out <path>` and SARIF 2.1.0 with `--sarif-out <path>`). Key fields shown (full schema in [schemas.md](https://github.com/sloppysnusnu/autoclave/blob/main/skills/skill-plugin-audit/references/schemas.md)):
+`autoclave lint` prints JSON to stdout by default (pass `--format text` for compact terminal output, `--out <path>` for JSON file output, and `--sarif-out <path>` for SARIF 2.1.0). Key fields shown (full schema in [schemas.md](https://github.com/sloppysnusnu/autoclave/blob/main/skills/skill-plugin-audit/references/schemas.md)):
 
 ```json
 {
@@ -55,7 +55,7 @@ Exit codes: `0` when findings are below `--fail-on`, `1` when findings meet `--f
 ### GitHub Actions (SARIF 2.1.0)
 
 ```yaml
-- uses: sloppysnusnu/autoclave@v1.0.4 # or ./ for a local checkout
+- uses: sloppysnusnu/autoclave@v1.0.5 # or ./ for a local checkout
   with:
     workspace: "."
     harness: "all"
@@ -73,7 +73,7 @@ Subcommands that accept `--harness <csv|all>` (`antigravity`, `claude-code`, `cu
 - `snapshot` — SHA-256 hash audited roots (or a single target) and diff against a prior snapshot.
 - `pin` — Create or selectively update a TOFU `pins.json` lockfile for MCP schemas, configs, and assets.
 - `inventory` — Discover skills, plugins, rules, stray items, and token budget.
-- `lint` — Run stdlib static checks (`--fail-on error|warning|none`, `--sarif-out`, `--pins`, `--exclude-tests`, `--skip-external-syntax`, `--skip-security-deep`, `--skip-mcp-deep`).
+- `lint` — Run stdlib static checks (`--format json|text`, `--fail-on error|warning|none`, `--sarif-out`, `--pins`, `--exclude-tests`, `--skip-external-syntax`, `--skip-security-deep`, `--skip-mcp-deep`).
 - `verify` — Run Phase 3 completeness gate and JSON schema validation.
 - `check-adherence` — Verify post-routing transcript adherence (`SKILL.md`, refs, scripts, tools).
 

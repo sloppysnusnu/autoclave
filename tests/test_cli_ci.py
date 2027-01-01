@@ -121,6 +121,224 @@ class TestFailOnThresholds(unittest.TestCase):
                 self.assertIn("--strict", err)
 
 
+class TestLintTextFormat(unittest.TestCase):
+    def test_format_text_clean_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            make_skill(home / ".agents" / "skills", "clean-skill", desc="Use when testing clean text output.")
+
+            rc, out, err = run_audit_cli(
+                ["lint", "--home", str(home), "--skip-external-syntax", "--format", "text"]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            lines = [ln for ln in out.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, msg=out)
+            self.assertEqual(lines[0], "PASS: 1 skills, 0 plugins, 0 errors, 0 warnings")
+
+    def test_format_text_error_with_line_and_warning_without_line(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            # Trigger an ERROR with a line number (INLINE_SECRET) and a WARNING without a line number
+            long_body = (
+                " ".join(["word"] * 520)
+                + "\n"
+                + "token = 'ghp_"
+                + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'\n"
+            )
+            skill_dir = make_skill(
+                home / ".agents" / "skills",
+                "mixed-skill",
+                desc="Use when testing mixed text findings.",
+                body=long_body,
+            )
+            skill_md = skill_dir / "SKILL.md"
+
+            rc, out, err = run_audit_cli(
+                ["lint", "--home", str(home), "--skip-external-syntax", "--format", "text"]
+            )
+            self.assertEqual(rc, 1, msg=err)
+            self.assertNotIn('{\n  "status":', out)
+            self.assertRegex(out, r"ERROR\s+INLINE_SECRET\s+" + re.escape(str(skill_md)) + r":\d+\s+")
+            self.assertRegex(out, r"WARNING\s+SKILL_BODY_OVER_500_WORDS\s+" + re.escape(str(skill_md)) + r"  ")
+            self.assertTrue(out.strip().endswith("FAIL: 1 skills, 0 plugins, 1 errors, 1 warnings"), msg=out)
+
+    def test_format_text_with_out_and_stdout_keeps_json_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            err_home = _make_error_home(tmp)
+            out_json = tmp / "lint.json"
+
+            rc, out, err = run_audit_cli(
+                [
+                    "lint",
+                    "--home",
+                    str(err_home),
+                    "--skip-external-syntax",
+                    "--format",
+                    "text",
+                    "--out",
+                    str(out_json),
+                    "--stdout",
+                ]
+            )
+            self.assertEqual(rc, 1, msg=err)
+            self.assertIn("FM_NAME_MISMATCH", out)
+            self.assertIn("FAIL: 1 skills, 0 plugins, 1 errors, 0 warnings", out)
+            # --out must still be valid JSON
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["error_count"], 1)
+
+    def test_format_text_skipped_syntax_note(self) -> None:
+        import lint as lint_mod
+
+        rendered = lint_mod._format_lint_text(
+            {
+                "status": "PASS",
+                "skills_checked": 1,
+                "plugins_checked": 0,
+                "error_count": 0,
+                "warning_count": 0,
+                "skipped_syntax_checks": [{"path": "/tmp/a.sh", "ext": ".sh", "runtime": "bash/sh", "reason": "missing"}],
+                "findings": [],
+            }
+        )
+        self.assertIn("Skipped external syntax checks: 1", rendered)
+        self.assertTrue(rendered.endswith("PASS: 1 skills, 0 plugins, 0 errors, 0 warnings"))
+
+    def test_format_invalid_choice_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            make_skill(home / ".agents" / "skills", "clean-skill", desc="Use when testing invalid format.")
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                with self.assertRaises(SystemExit) as cm:
+                    lib_cli.main(["lint", "--home", str(home), "--skip-external-syntax", "--format", "yaml"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("invalid choice", err.getvalue())
+
+    def test_format_text_edge_cases_and_sarif_fail_on_none(self) -> None:
+        import argparse
+        import lint as lint_mod
+
+        rendered = lint_mod._format_lint_text(
+            {
+                "status": None,
+                "skills_checked": None,
+                "plugins_checked": 0,
+                "error_count": None,
+                "warning_count": 0,
+                "findings": [
+                    "not-a-dict",
+                    {"severity": None, "code": None, "path": None, "line": True, "message": "line1\nline2\r\nline3"},
+                    {"severity": "WARNING", "code": "W1", "path": "/a/b.md", "line": 0, "message": "zero line"},
+                    {"severity": "ERROR", "code": "E1", "path": "/a/c.md", "line": -3, "message": "neg line"},
+                    {"severity": "WARNING", "code": "W2", "path": "   ", "line": 10, "message": "   \n  "},
+                    {"severity": "ERROR", "code": "E2", "path": "/a/d.md", "line": 4, "message": ""},
+                ],
+                "skipped_syntax_checks": "not-a-list",
+            }
+        )
+        out_lines = rendered.splitlines()
+        self.assertEqual(len(out_lines), 6, msg=rendered)
+        self.assertEqual(out_lines[0], "INFO    UNKNOWN  line1 line2 line3")
+        self.assertEqual(out_lines[1], "WARNING W1  /a/b.md  zero line")
+        self.assertEqual(out_lines[2], "ERROR   E1  /a/c.md  neg line")
+        self.assertEqual(out_lines[3], "WARNING W2")
+        self.assertEqual(out_lines[4], "ERROR   E2  /a/d.md:4")
+        self.assertEqual(out_lines[5], "UNKNOWN: 0 skills, 0 plugins, 0 errors, 0 warnings")
+
+        # Direct cmd_lint with empty/None format fails fast with exit 2
+        for bad_fmt in ("", None):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = lint_mod.cmd_lint(argparse.Namespace(format=bad_fmt))
+            self.assertEqual(rc, 2)
+            self.assertIn("invalid --format", err_buf.getvalue())
+
+        # Direct cmd_lint with format="text" on strict cp1252 stdout does not raise UnicodeEncodeError
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            make_skill(home / ".agents" / "skills", "uni-\u2603-skill", name="wrong-\u65e5\u672c\u8a9e", desc="Use when testing cp1252.")
+            raw_buf = io.BytesIO()
+            cp_stream = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+            ns = argparse.Namespace(
+                inventory=None,
+                target=None,
+                out=None,
+                stdout=False,
+                format="text",
+                sarif_out=None,
+                fail_on="error",
+                strict=False,
+                include_disabled=False,
+                skip_external_syntax=True,
+                skip_security_deep=False,
+                skip_mcp_deep=False,
+                exclude_tests=False,
+                pins=None,
+                home=str(home),
+                harness="antigravity",
+                workspace=None,
+            )
+            with redirect_stdout(cp_stream):
+                rc = lint_mod.cmd_lint(ns)
+                cp_stream.flush()
+            self.assertEqual(rc, 1)
+            cp_text = raw_buf.getvalue().decode("cp1252")
+            self.assertIn("FM_NAME_MISMATCH", cp_text)
+            self.assertIn("FAIL: 1 skills, 0 plugins, 1 errors, 0 warnings", cp_text)
+
+        # --format text + --out WITHOUT --stdout writes valid JSON and prints summary line
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            err_home = _make_error_home(tmp)
+            out_json = tmp / "lint_no_stdout.json"
+            rc, out, err = run_audit_cli(
+                [
+                    "lint",
+                    "--home",
+                    str(err_home),
+                    "--skip-external-syntax",
+                    "--format",
+                    "text",
+                    "--out",
+                    str(out_json),
+                ]
+            )
+            self.assertEqual(rc, 1, msg=err)
+            self.assertIn("Lint report written:", out)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "FAIL")
+
+        # --format text + --sarif-out + --fail-on none exits 0 and writes valid SARIF
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            err_home = _make_error_home(tmp)
+            sarif_out = tmp / "out.sarif"
+            rc, out, err = run_audit_cli(
+                [
+                    "lint",
+                    "--home",
+                    str(err_home),
+                    "--skip-external-syntax",
+                    "--format",
+                    "text",
+                    "--fail-on",
+                    "none",
+                    "--sarif-out",
+                    str(sarif_out),
+                ]
+            )
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("FM_NAME_MISMATCH", out)
+            self.assertIn("PASS: 1 skills, 0 plugins, 1 errors, 0 warnings", out)
+            sarif_doc = json.loads(sarif_out.read_text(encoding="utf-8"))
+            self.assertEqual(sarif_doc["version"], "2.1.0")
+
+
 class TestStandaloneCliEntrypoint(unittest.TestCase):
     def test_lib_cli_help(self) -> None:
         out = io.StringIO()

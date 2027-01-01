@@ -1294,7 +1294,60 @@ def _check_cross_harness_collisions(
             )
 
 
+def _format_lint_text(report: dict[str, Any]) -> str:
+    """Format a lint report dict as compact, plain-text terminal output."""
+    lines: list[str] = []
+    for f in report.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity") if f.get("severity") is not None else "INFO")
+        code = str(f.get("code") if f.get("code") is not None else "UNKNOWN")
+        raw_path = f.get("path")
+        path = "" if raw_path is None else str(raw_path).strip()
+        line_no = f.get("line")
+        if path and isinstance(line_no, int) and not isinstance(line_no, bool) and line_no > 0:
+            loc = f"{path}:{line_no}"
+        else:
+            loc = path
+        raw_msg = f.get("message")
+        msg = " ".join(("" if raw_msg is None else str(raw_msg)).splitlines()).strip()
+        parts = [f"{sev:<7} {code}"]
+        if loc:
+            parts.append(loc)
+        if msg:
+            parts.append(msg)
+        lines.append("  ".join(parts))
+
+    skipped = report.get("skipped_syntax_checks")
+    if isinstance(skipped, (list, tuple)) and skipped:
+        lines.append(f"Skipped external syntax checks: {len(skipped)}")
+
+    status = report.get("status")
+    summary = (
+        f"{'UNKNOWN' if status is None else status}: "
+        f"{int(report.get('skills_checked') or 0)} skills, "
+        f"{int(report.get('plugins_checked') or 0)} plugins, "
+        f"{int(report.get('error_count') or 0)} errors, "
+        f"{int(report.get('warning_count') or 0)} warnings"
+    )
+    lines.append(summary)
+    return "\n".join(lines)
+
+
+def _print_stdout_safe(text: str) -> None:
+    """Print text to stdout without crashing on non-UTF-8 console encodings (e.g. Windows cp1252)."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def cmd_lint(args: argparse.Namespace) -> int:
+    output_format = getattr(args, "format", "json")
+    if output_format not in ("json", "text"):
+        print(f"ERROR: invalid --format {output_format!r} (expected 'json' or 'text')", file=sys.stderr)
+        return 2
     raw_fail_on = getattr(args, "fail_on", None)
     strict_flag = bool(getattr(args, "strict", False))
     if strict_flag and raw_fail_on is not None:
@@ -1568,12 +1621,14 @@ def cmd_lint(args: argparse.Namespace) -> int:
         _write_text_atomic(Path(sarif_out), json.dumps(sarif_doc, indent=2))
 
     if args.out and not getattr(args, "stdout", False):
-        print(
+        _print_stdout_safe(
             f"Lint report written: {args.out} "
             f"(status={report['status']}, target={target_spec}, "
             f"{len(target_skills)} skills, {len(target_plugins)} plugins, "
             f"{err_count} errors, {warn_count} warnings)"
         )
+    elif output_format == "text":
+        _print_stdout_safe(_format_lint_text(report))
     else:
         print(json.dumps(report, indent=2))
     return 1 if failed else 0

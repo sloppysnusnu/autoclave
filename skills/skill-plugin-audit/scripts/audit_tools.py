@@ -151,7 +151,13 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--inventory", help="Existing inventory.json path (avoids rescanning).")
     pl.add_argument("--target", help="Optional target scope: 'plugin:<name>' or 'skill:<slug-or-name>'.")
     pl.add_argument("--out", help="Optional output JSON report path.")
-    pl.add_argument("--stdout", action="store_true", help="Print full JSON report to stdout even when --out is set.")
+    pl.add_argument("--stdout", action="store_true", help="Print full report to stdout even when --out is set.")
+    pl.add_argument(
+        "--format",
+        choices=("json", "text"),
+        default="json",
+        help="Stdout output format: 'json' (default) or compact 'text' (--out always writes JSON).",
+    )
     pl.add_argument("--sarif-out", help="Optional output SARIF 2.1.0 JSON path.")
     pl.add_argument(
         "--fail-on",
