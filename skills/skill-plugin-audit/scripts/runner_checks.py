@@ -678,11 +678,19 @@ def _check_direct_runner_cmd(
     return None
 
 
+_RUNNER_DEOBF_TRANS = str.maketrans("", "", "\"'`^\\")
+_SHELL_RUNNER_GATE_KWS = ("npx", "pnpx", "bunx", "uvx", "pipx", "eval")
+
+
 def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: bool = True) -> bool:
-    if _depth > 6:
+    if not text or _depth > 6:
         return False
     # Collapse shell/PowerShell/batch line continuations without letting `#` comments swallow the next line
     collapsed = _collapse_shell_continuations(text, strip_hash_lines=True)
+    if "$'" not in collapsed:
+        low = collapsed.lower().translate(_RUNNER_DEOBF_TRANS)
+        if not any(kw in low for kw in _SHELL_RUNNER_GATE_KWS):
+            return False
     for line in collapsed.splitlines():
         stripped = _strip_inline_shell_comment(line).strip()
         if not stripped or stripped.startswith("#") or stripped.startswith("::") or re.match(r"(?i)^@?rem(?:\s|$)", stripped):

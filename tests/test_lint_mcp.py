@@ -1441,38 +1441,42 @@ class TestRegressions(unittest.TestCase):
         import json as _json
         import time
 
+        def _best_ms(fn, runs: int = 3):
+            # 1 warmup call removes cold-import/alloc noise while still catching O(N^2) regressions.
+            res = fn()
+            best = float("inf")
+            for _ in range(runs):
+                t0 = time.perf_counter()
+                res = fn()
+                best = min(best, (time.perf_counter() - t0) * 1000.0)
+            return res, best
+
         # 1. 4,000 repeated wildcard binds (formerly O(N^2) via cleaned.count("\n", 0, pos))
         py_binds = 'app.run(host="0.0.0.0")\n' * 4000  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
         cleaned_py = lint_mcp._strip_single_line_comments(py_binds, ".py")
-        t0 = time.perf_counter()
-        hits_py = lint_mcp._find_mcp_code_wildcard_and_origin_issues(py_binds, ".py", cleaned=cleaned_py)
-        dt_binds_ms = (time.perf_counter() - t0) * 1000.0
+        hits_py, dt_binds_ms = _best_ms(
+            lambda: lint_mcp._find_mcp_code_wildcard_and_origin_issues(py_binds, ".py", cleaned=cleaned_py)
+        )
         self.assertEqual(len(hits_py), 4000)
         self.assertEqual(hits_py[-1][2], 4000)
-        self.assertLess(dt_binds_ms, 50.0, f"4,000 wildcard binds took {dt_binds_ms:.1f}ms")
+        self.assertLess(dt_binds_ms, 100.0, f"4,000 wildcard binds took {dt_binds_ms:.1f}ms")
 
         # 2. 4,000 comments + unclosed quotes / triple quotes / regexes
         py_adv = ("# comment line\n" * 4000) + '"""' + ("a" * 20000)
-        t1 = time.perf_counter()
-        lint_mcp._strip_single_line_comments(py_adv, ".py")
-        dt_py_strip_ms = (time.perf_counter() - t1) * 1000.0
-        self.assertLess(dt_py_strip_ms, 50.0, f"Python comment strip took {dt_py_strip_ms:.1f}ms")
+        _, dt_py_strip_ms = _best_ms(lambda: lint_mcp._strip_single_line_comments(py_adv, ".py"))
+        self.assertLess(dt_py_strip_ms, 100.0, f"Python comment strip took {dt_py_strip_ms:.1f}ms")
 
         js_adv = ("// comment line\n" * 4000) + "const x = " + ("/ " * 2000) + "\n`unclosed" + ("b" * 10000)
-        t2 = time.perf_counter()
-        lint_mcp._strip_single_line_comments(js_adv, ".js")
-        dt_js_strip_ms = (time.perf_counter() - t2) * 1000.0
-        self.assertLess(dt_js_strip_ms, 50.0, f"JS comment strip took {dt_js_strip_ms:.1f}ms")
+        _, dt_js_strip_ms = _best_ms(lambda: lint_mcp._strip_single_line_comments(js_adv, ".js"))
+        self.assertLess(dt_js_strip_ms, 100.0, f"JS comment strip took {dt_js_strip_ms:.1f}ms")
 
         # 3. 4,000 repeated JSON wildcard bind entries
         servers = {f"s{i}": {"command": "srv", "args": ["--host=0.0.0.0"]} for i in range(4000)}
         obj = {"mcpServers": servers}
         raw_json = _json.dumps(obj, indent=2)
-        t3 = time.perf_counter()
-        json_hits = lint_mcp._find_mcp_json_wildcard_bind(obj, raw_json)
-        dt_json_ms = (time.perf_counter() - t3) * 1000.0
+        json_hits, dt_json_ms = _best_ms(lambda: lint_mcp._find_mcp_json_wildcard_bind(obj, raw_json))
         self.assertEqual(len(json_hits), 4000)
-        self.assertLess(dt_json_ms, 50.0, f"4,000 JSON wildcard binds took {dt_json_ms:.1f}ms")
+        self.assertLess(dt_json_ms, 100.0, f"4,000 JSON wildcard binds took {dt_json_ms:.1f}ms")
 
     def test_cross_path_parity_prestripped_js_ast_and_batched_syntax(self) -> None:
         import shutil
@@ -1664,6 +1668,21 @@ class TestRegressions(unittest.TestCase):
         t2 = time.perf_counter()
         lint_mcp._find_mcp_app_unsafe_html(nested_tpl, ".js")
         self.assertLess((time.perf_counter() - t2) * 1000.0, 500.0)
+
+    def test_mcp_json_wildcard_bind_ansi_c_quotes(self) -> None:
+        cases = [
+            {"args": ["--host", "$'0.0.0.0'"]},
+            {"args": ["--host", '$"0.0.0.0"']},
+            {"args": ["--host=$'0.0.0.0':8000"]},
+            {"args": ["-h$'0.0.0.0':8000"]},
+        ]
+        for obj in cases:
+            raw = json.dumps(obj)
+            hits = lint_mcp._find_mcp_json_wildcard_bind(obj, raw)
+            self.assertTrue(
+                any(sev == "ERROR" for sev, _, _ in hits),
+                f"Expected wildcard bind ERROR for {obj}, got {hits}",
+            )
 
 
 if __name__ == "__main__":

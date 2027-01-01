@@ -433,9 +433,11 @@ _MCP_JSON_BIND_ENV_RE = re.compile(r"(?i)(?:^|_)(?:HOST(?:NAME)?|BIND(?:_URL)?|L
 def _is_wildcard_bind_addr(raw: str) -> bool:
     """Return True if `raw` (host, host:port, [ipv6]:port, or URL) binds an unspecified IPv4/IPv6 wildcard."""
     s = raw.strip()
-    if not s:
+    if s in ("0.0.0.0", "::", "::0"):
+        return True
+    if not s or s in ("127.0.0.1", "localhost", "::1"):
         return False
-    if _MCP_URL_SCHEME_PREFIX_RE.match(s):
+    if "://" in s and _MCP_URL_SCHEME_PREFIX_RE.match(s):
         try:
             host = urllib.parse.urlsplit(s).hostname or ""
         except ValueError:
@@ -471,6 +473,10 @@ def _is_wildcard_bind_addr(raw: str) -> bool:
     return bool(mapped is not None and mapped.is_unspecified)
 
 
+def _has_ws(s: str) -> bool:
+    return " " in s or "\t" in s or "\n" in s or "\r" in s or (not s.isascii() and any(ch.isspace() for ch in s))
+
+
 def _find_mcp_json_wildcard_bind(
     obj: Any,
     raw_text: str,
@@ -494,27 +500,48 @@ def _find_mcp_json_wildcard_bind(
     def _scan_tokens(str_args: list[str], source: str) -> None:
         flat: list[str] = []
         for a in str_args:
-            if any(ch.isspace() for ch in a.strip()):
+            a_s = a.strip()
+            if _has_ws(a_s):
                 parts = _split_shell_words_linear(a)
                 if len(parts) == 1:
-                    unq = _unquote_shell_token(parts[0].strip())
-                    if unq != parts[0].strip() and any(ch.isspace() for ch in unq):
+                    p0 = parts[0].strip()
+                    unq = _unquote_shell_token(p0)
+                    if unq != p0 and _has_ws(unq):
                         parts = _split_shell_words_linear(unq)
                 flat.extend(parts)
             else:
                 flat.append(a)
+        n_flat = len(flat)
         for i, tok in enumerate(flat):
-            tl = _unquote_shell_token(tok.strip())
-            m_eq = _MCP_JSON_BIND_EQ_RE.match(tl)
-            m_att = _MCP_JSON_BIND_ATT_RE.match(tl) if not m_eq else None
-            if m_eq and _is_wildcard_bind_addr(_unquote_shell_token(m_eq.group(1).strip())):
-                line = _lazy_line(tok)
-                hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok})", line))
-            elif m_att and _is_wildcard_bind_addr(_unquote_shell_token(m_att.group(1).strip())):
-                line = _lazy_line(tok)
-                hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok})", line))
-            elif tl.lower() in ("--host", "--hostname", "--bind", "--listen", "-h", "-b") and i + 1 < len(flat):
-                nxt = _unquote_shell_token(flat[i + 1].strip())
+            t_s = tok.strip()
+            tl = (
+                _unquote_shell_token(t_s)
+                if (t_s and ("'" in t_s or '"' in t_s or "\\" in t_s))
+                else t_s
+            )
+            if not tl.startswith("-"):
+                continue
+            m_eq = _MCP_JSON_BIND_EQ_RE.match(tl) if "=" in tl else None
+            m_att = _MCP_JSON_BIND_ATT_RE.match(tl) if (m_eq is None and len(tl) > 2 and tl[1] in ("h", "H", "b", "B")) else None
+            if m_eq:
+                val = m_eq.group(1).strip()
+                val_u = _unquote_shell_token(val) if (val and ("'" in val or '"' in val or "\\" in val)) else val
+                if _is_wildcard_bind_addr(val_u):
+                    line = _lazy_line(tok)
+                    hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok})", line))
+            elif m_att:
+                val = m_att.group(1).strip()
+                val_u = _unquote_shell_token(val) if (val and ("'" in val or '"' in val or "\\" in val)) else val
+                if _is_wildcard_bind_addr(val_u):
+                    line = _lazy_line(tok)
+                    hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok})", line))
+            elif tl.lower() in ("--host", "--hostname", "--bind", "--listen", "-h", "-b") and i + 1 < n_flat:
+                nxt_raw = flat[i + 1].strip()
+                nxt = (
+                    _unquote_shell_token(nxt_raw)
+                    if (nxt_raw and ("'" in nxt_raw or '"' in nxt_raw or "\\" in nxt_raw))
+                    else nxt_raw
+                )
                 if _is_wildcard_bind_addr(nxt):
                     line = _lazy_line(nxt)
                     hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok} {nxt})", line))
@@ -526,13 +553,17 @@ def _find_mcp_json_wildcard_bind(
             cmd = node.get("command")
             if isinstance(cmd, list):
                 _scan_tokens([a for a in cmd if isinstance(a, str)], "command")
-            elif isinstance(cmd, str) and cmd.strip():
-                _scan_tokens(_split_shell_words_linear(cmd), "command")
+            elif isinstance(cmd, str):
+                cmd_s = cmd.strip()
+                if cmd_s:
+                    _scan_tokens(_split_shell_words_linear(cmd) if _has_ws(cmd_s) else [cmd_s], "command")
             args = node.get("args")
             if isinstance(args, list):
                 _scan_tokens([a for a in args if isinstance(a, str)], "args")
-            elif isinstance(args, str) and args.strip():
-                _scan_tokens(_split_shell_words_linear(args), "args")
+            elif isinstance(args, str):
+                args_s = args.strip()
+                if args_s:
+                    _scan_tokens(_split_shell_words_linear(args) if _has_ws(args_s) else [args_s], "args")
             env = node.get("env")
             if isinstance(env, dict):
                 for ek, ev in env.items():
@@ -1297,31 +1328,54 @@ def _find_mcp_code_wildcard_and_origin_issues(
         cleaned = _strip_single_line_comments(text, ext)
     http_re = _MCP_PY_HTTP_SERVER_RE if ext == ".py" else _MCP_JS_HTTP_SERVER_RE
 
+    cleaned_lower: str | None = None
     if "0.0.0.0" in cleaned or "::" in cleaned or ":0" in cleaned:
-        for m_bind in _MCP_WILDCARD_BIND_CODE_RE.finditer(cleaned):
-            if not _is_wildcard_bind_addr(m_bind.group(1)):
-                continue
-            bind_line, line_offsets = _line_at_offset(cleaned, m_bind.start(), line_offsets)
-            hits.append(
-                (
-                    "ERROR",
-                    f"Local server binds wildcard address ({m_bind.group(1)}) instead of 127.0.0.1/localhost",
-                    bind_line,
+        cleaned_lower = cleaned.lower()
+        if (
+            "host" in cleaned_lower
+            or ".listen" in cleaned_lower
+            or ".bind" in cleaned_lower
+            or "httpserver" in cleaned_lower
+            or ".run" in cleaned_lower
+        ):
+            for m_bind in _MCP_WILDCARD_BIND_CODE_RE.finditer(cleaned):
+                if not _is_wildcard_bind_addr(m_bind.group(1)):
+                    continue
+                bind_line, line_offsets = _line_at_offset(cleaned, m_bind.start(), line_offsets)
+                hits.append(
+                    (
+                        "ERROR",
+                        f"Local server binds wildcard address ({m_bind.group(1)}) instead of 127.0.0.1/localhost",
+                        bind_line,
+                    )
                 )
-            )
 
     if ext == ".py" and ('""' in cleaned or "''" in cleaned):
-        for m_eb in _MCP_PY_EMPTY_BIND_RE.finditer(cleaned):
-            bind_line, line_offsets = _line_at_offset(cleaned, m_eb.start(), line_offsets)
-            hits.append(
-                (
-                    "ERROR",
-                    "Local server binds wildcard address ('') instead of 127.0.0.1/localhost",
-                    bind_line,
+        if cleaned_lower is None:
+            cleaned_lower = cleaned.lower()
+        if "httpserver" in cleaned_lower or ".bind" in cleaned_lower:
+            for m_eb in _MCP_PY_EMPTY_BIND_RE.finditer(cleaned):
+                bind_line, line_offsets = _line_at_offset(cleaned, m_eb.start(), line_offsets)
+                hits.append(
+                    (
+                        "ERROR",
+                        "Local server binds wildcard address ('') instead of 127.0.0.1/localhost",
+                        bind_line,
+                    )
                 )
-            )
 
-    m_srv = http_re.search(cleaned)
+    run_http_re = True
+    if ext == ".py":
+        run_http_re = (
+            "HTTPServer" in cleaned
+            or "BaseHTTPRequestHandler" in cleaned
+            or "FastAPI" in cleaned
+            or "Starlette" in cleaned
+            or "web.Application" in cleaned
+            or "uvicorn.run" in cleaned
+            or "transport" in cleaned
+        )
+    m_srv = http_re.search(cleaned) if run_http_re else None
     if m_srv is not None and (not _MCP_ORIGIN_HOST_GUARD_RE.search(cleaned) or _MCP_ORIGIN_DISABLED_RE.search(cleaned)):
         server_line, line_offsets = _line_at_offset(cleaned, m_srv.start(), line_offsets)
         hits.append(

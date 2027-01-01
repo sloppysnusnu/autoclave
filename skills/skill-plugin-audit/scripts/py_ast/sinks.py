@@ -180,6 +180,51 @@ def _check_call_sinks(
 
 _SINK_CHECK_MODS = frozenset({"builtins", "os", "asyncio", "ssl", "subprocess", "shelve", "yaml"})
 
+_LEAF_NODE_TYPES: frozenset[type[ast.AST]] = frozenset(
+    {
+        ast.Name,
+        ast.Constant,
+        ast.Load,
+        ast.Store,
+        ast.Del,
+        ast.Pass,
+        ast.Break,
+        ast.Continue,
+        ast.alias,
+        ast.Global,
+        ast.Nonlocal,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.FloorDiv,
+        ast.Mod,
+        ast.Pow,
+        ast.LShift,
+        ast.RShift,
+        ast.BitOr,
+        ast.BitXor,
+        ast.BitAnd,
+        ast.MatMult,
+        ast.And,
+        ast.Or,
+        ast.Not,
+        ast.Invert,
+        ast.UAdd,
+        ast.USub,
+        ast.Eq,
+        ast.NotEq,
+        ast.Lt,
+        ast.LtE,
+        ast.Gt,
+        ast.GtE,
+        ast.Is,
+        ast.IsNot,
+        ast.In,
+        ast.NotIn,
+    }
+)
+
 
 def _is_potential_sink_call(resolved_mod: str, resolved_attr: str) -> bool:
     if not resolved_mod and not resolved_attr:
@@ -332,13 +377,19 @@ class _PythonSinkAnalyzer:
             rhs_val = rhs_val.value
         if (
             isinstance(node.op, ast.BitOr)
-            and tid in state.dicts
+            and (
+                tid in state.dicts
+                or type(rhs_val) is ast.Dict
+                or (type(rhs_val) is ast.Name and rhs_val.id in state.dicts)
+            )
             and (
                 isinstance(rhs_val, (ast.Dict, ast.Call, ast.Name, ast.IfExp, ast.BoolOp, ast.Subscript))
                 or (isinstance(rhs_val, ast.BinOp) and isinstance(rhs_val.op, ast.BitOr))
             )
         ):
-            state.dicts[tid] = _append_dicts_bounded(state.dicts[tid], [_snapshot_dict_expr(state, rhs_val)])
+            existing_d = state.dicts.get(tid)
+            snap_rhs = _snapshot_dict_expr(state, rhs_val)
+            state.dicts[tid] = _append_dicts_bounded(existing_d, (snap_rhs,)) if existing_d is not None else (snap_rhs,)
         elif isinstance(node.op, ast.BitOr) and tid in state.dicts and isinstance(rhs_val, (ast.List, ast.Tuple)):
             ks: list[ast.expr | None] = []
             vs: list[ast.expr] = []
@@ -349,7 +400,7 @@ class _PythonSinkAnalyzer:
                         ks.append(ast.Constant(value=kc))
                         vs.append(snap_v)
             if ks:
-                state.dicts[tid] = _append_dicts_bounded(state.dicts[tid], [ast.Dict(keys=ks, values=vs)])
+                state.dicts[tid] = _append_dicts_bounded(state.dicts[tid], (ast.Dict(keys=ks, values=vs),))
         elif isinstance(node.op, ast.Add) and tid in state.consts:
             rhs_list = _eval_str_exprs(state, node.value)
             if rhs_list:
@@ -367,7 +418,7 @@ class _PythonSinkAnalyzer:
                     if len(combined_s) >= 16:
                         break
                 if combined_s:
-                    state.consts[tid] = combined_s
+                    state.consts[tid] = tuple(combined_s)
                 else:
                     state.consts.pop(tid, None)
             else:
@@ -381,7 +432,7 @@ class _PythonSinkAnalyzer:
                         bv = bool(v) or b
                         if bv not in dedup_b:
                             dedup_b.append(bv)
-                state.consts[tid] = dedup_b[:16]
+                state.consts[tid] = tuple(dedup_b[:16])
             else:
                 state.consts.pop(tid, None)
         else:
@@ -399,20 +450,198 @@ class _PythonSinkAnalyzer:
         state: _ScopeState,
         deferred_fns: list[tuple[list[ast.AST], _ScopeState]],
     ) -> None:
+        cls = type(node)
+        if cls in _LEAF_NODE_TYPES:
+            return
         if self._depth >= _MAX_AST_DEPTH:
             return
         self._depth += 1
         try:
-            self._scan_node_inner(node, state, deferred_fns)
+            self._scan_node_inner(node, cls, state, deferred_fns)
         finally:
             self._depth -= 1
 
     def _scan_node_inner(
         self,
         node: ast.AST,
+        cls: type[ast.AST],
         state: _ScopeState,
         deferred_fns: list[tuple[list[ast.AST], _ScopeState]],
     ) -> None:
+        # Fast-path common expression/statement containers without isinstance chains or ast.iter_child_nodes.
+        if cls is ast.Expr:
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.Attribute:
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.Subscript:
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.slice, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.Return:
+            val = node.value  # type: ignore[attr-defined]
+            if val is not None:
+                self._scan_node(val, state, deferred_fns)
+            return
+        if cls is ast.Compare:
+            self._scan_node(node.left, state, deferred_fns)  # type: ignore[attr-defined]
+            for comp in node.comparators:  # type: ignore[attr-defined]
+                self._scan_node(comp, state, deferred_fns)
+            return
+        if cls is ast.BinOp:
+            self._scan_node(node.left, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.right, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.BoolOp:
+            for val in node.values:  # type: ignore[attr-defined]
+                self._scan_node(val, state, deferred_fns)
+            return
+        if cls is ast.UnaryOp:
+            self._scan_node(node.operand, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.List or cls is ast.Tuple or cls is ast.Set:
+            for elt in node.elts:  # type: ignore[attr-defined]
+                self._scan_node(elt, state, deferred_fns)
+            return
+        if cls is ast.Dict:
+            for k in node.keys:  # type: ignore[attr-defined]
+                if k is not None:
+                    self._scan_node(k, state, deferred_fns)
+            for v in node.values:  # type: ignore[attr-defined]
+                self._scan_node(v, state, deferred_fns)
+            return
+        if cls is ast.IfExp:
+            self._scan_node(node.test, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.body, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.orelse, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.JoinedStr:
+            for v in node.values:  # type: ignore[attr-defined]
+                self._scan_node(v, state, deferred_fns)
+            return
+        if cls is ast.FormattedValue:
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            fmt = node.format_spec  # type: ignore[attr-defined]
+            if fmt is not None:
+                self._scan_node(fmt, state, deferred_fns)
+            return
+        if cls is ast.Starred or cls is ast.Await or cls is ast.YieldFrom:
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            return
+        if cls is ast.Yield:
+            val = node.value  # type: ignore[attr-defined]
+            if val is not None:
+                self._scan_node(val, state, deferred_fns)
+            return
+        if cls is ast.Slice:
+            lower = node.lower  # type: ignore[attr-defined]
+            if lower is not None:
+                self._scan_node(lower, state, deferred_fns)
+            upper = node.upper  # type: ignore[attr-defined]
+            if upper is not None:
+                self._scan_node(upper, state, deferred_fns)
+            step = node.step  # type: ignore[attr-defined]
+            if step is not None:
+                self._scan_node(step, state, deferred_fns)
+            return
+        if cls is ast.Raise:
+            exc = node.exc  # type: ignore[attr-defined]
+            if exc is not None:
+                self._scan_node(exc, state, deferred_fns)
+            cause = node.cause  # type: ignore[attr-defined]
+            if cause is not None:
+                self._scan_node(cause, state, deferred_fns)
+            return
+        if cls is ast.Assert:
+            self._scan_node(node.test, state, deferred_fns)  # type: ignore[attr-defined]
+            msg = node.msg  # type: ignore[attr-defined]
+            if msg is not None:
+                self._scan_node(msg, state, deferred_fns)
+            return
+        if cls is ast.Call:
+            fn = node.func  # type: ignore[attr-defined]
+            while type(fn) is ast.NamedExpr:
+                fn = fn.value
+            lineno = getattr(node, "lineno", 0)
+            self._scan_node(node.func, state, deferred_fns)  # type: ignore[attr-defined]
+            resolved_mod, resolved_attr, bare_sink = _resolve_call_target(state, fn)
+            check_sinks = _is_potential_sink_call(resolved_mod, resolved_attr)
+            pre_arg_state: _ScopeState | None = None
+            if check_sinks and (node.args or node.keywords) and _call_args_have_named_expr(  # type: ignore[attr-defined]
+                node, check_nested_calls=True  # type: ignore[arg-type]
+            ):
+                pre_arg_state = state.copy()
+            for arg in node.args:  # type: ignore[attr-defined]
+                self._scan_node(arg, state, deferred_fns)
+            for kw in node.keywords:  # type: ignore[attr-defined]
+                self._scan_node(kw.value, state, deferred_fns)
+            if bare_sink is not None:
+                self.sinks.append(f"line {lineno}: bare {bare_sink}()")
+            if check_sinks:
+                if pre_arg_state is not None:
+                    sinks_before = len(self.sinks)
+                    _check_call_sinks(pre_arg_state, node, resolved_mod, resolved_attr, lineno, self.sinks)  # type: ignore[arg-type]
+                    if len(self.sinks) == sinks_before:
+                        _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)  # type: ignore[arg-type]
+                else:
+                    _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)  # type: ignore[arg-type]
+            _apply_dict_method_mutation(state, node, fn)  # type: ignore[arg-type]
+            return
+        if cls is ast.Assign:
+            # Python evaluates RHS before target expressions (e.g. `d[f("id")] = (f := os.system)`).
+            val = node.value  # type: ignore[attr-defined]
+            targets = node.targets  # type: ignore[attr-defined]
+            self._scan_node(val, state, deferred_fns)
+            for tgt in targets:
+                self._scan_node(tgt, state, deferred_fns)
+            lineno = getattr(node, "lineno", 0)
+            if len(targets) > 1:
+                pre_state = state.copy()
+                pending: list[tuple[ast.AST, _Binding | None, bool]] = []
+                res_rhs = None
+                for tgt in targets:
+                    _check_ssl_attr_assign(pre_state, tgt, val, lineno, self.sinks)
+                    if type(tgt) is ast.Name:
+                        if res_rhs is None:
+                            res_rhs = _resolve_expr(pre_state, val)
+                        pending.append((tgt, _compute_name_binding(pre_state, tgt.id, val, resolved=res_rhs), res_rhs.ambig_mod))
+                    else:
+                        pending.append((tgt, None, False))
+                for tgt, bnd, is_ambig_rhs in pending:
+                    if type(tgt) is ast.Name and bnd is not None:
+                        _apply_name_binding(state, tgt.id, bnd, ambig_mod=is_ambig_rhs)
+                    else:
+                        _assign_single(state, tgt, val, rhs_state=pre_state)
+            else:
+                for tgt in targets:
+                    _check_ssl_attr_assign(state, tgt, val, lineno, self.sinks)
+                    _assign_single(state, tgt, val)
+            return
+        if cls is ast.AugAssign:
+            self._scan_node(node.target, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_aug_assign(node, state)  # type: ignore[arg-type]
+            return
+        if cls is ast.AnnAssign:
+            self._scan_node(node.target, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.annotation, state, deferred_fns)  # type: ignore[attr-defined]
+            val = node.value  # type: ignore[attr-defined]
+            if val is not None:
+                self._scan_node(val, state, deferred_fns)
+                _check_ssl_attr_assign(state, node.target, val, getattr(node, "lineno", 0), self.sinks)  # type: ignore[attr-defined]
+                _assign_single(state, node.target, val)  # type: ignore[attr-defined]
+            return
+        if cls is ast.NamedExpr:
+            self._scan_node(node.target, state, deferred_fns)  # type: ignore[attr-defined]
+            self._scan_node(node.value, state, deferred_fns)  # type: ignore[attr-defined]
+            _assign_single(state, node.target, node.value)  # type: ignore[attr-defined]
+            return
+        if cls is ast.If:
+            self._scan_node(node.test, state, deferred_fns)  # type: ignore[attr-defined]
+            self._run_branches([node.body, node.orelse], state, deferred_fns)  # type: ignore[attr-defined]
+            return
+
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self._scan_func_def(node, state, deferred_fns)
             return
@@ -484,8 +713,8 @@ class _PythonSinkAnalyzer:
                         comp_state,
                         wt,
                         (
-                            list(comp_state.consts[wt]) if wt in comp_state.consts else None,
-                            list(comp_state.dicts[wt]) if wt in comp_state.dicts else None,
+                            comp_state.consts[wt] if wt in comp_state.consts else None,
+                            comp_state.dicts[wt] if wt in comp_state.dicts else None,
                             comp_state.syms.get(wt),
                             comp_state.mods.get(wt),
                         ),
@@ -498,10 +727,10 @@ class _PythonSinkAnalyzer:
                         state.shadowed.add(wt)
                     state.consts.pop(wt, None)
                     if wt in merged_comp.consts:
-                        state.consts[wt] = list(merged_comp.consts[wt])
+                        state.consts[wt] = merged_comp.consts[wt]
                     state.dicts.pop(wt, None)
                     if wt in merged_comp.dicts:
-                        state.dicts[wt] = list(merged_comp.dicts[wt])
+                        state.dicts[wt] = merged_comp.dicts[wt]
                     if wt in merged_comp.syms:
                         state.syms[wt] = merged_comp.syms[wt]
                     else:
@@ -513,40 +742,6 @@ class _PythonSinkAnalyzer:
                     state.ambiguous_mods.discard(wt)
                     if wt in merged_comp.ambiguous_mods:
                         state.ambiguous_mods.add(wt)
-            return
-        if isinstance(node, ast.Call):
-            fn = node.func
-            while isinstance(fn, ast.NamedExpr):
-                fn = fn.value
-            lineno = getattr(node, "lineno", 0)
-            self._scan_node(node.func, state, deferred_fns)
-            resolved_mod, resolved_attr, bare_sink = _resolve_call_target(state, fn)
-            check_sinks = _is_potential_sink_call(resolved_mod, resolved_attr)
-            pre_arg_state: _ScopeState | None = None
-            if check_sinks and (node.args or node.keywords) and _call_args_have_named_expr(
-                node, check_nested_calls=True
-            ):
-                pre_arg_state = state.copy()
-            for arg in node.args:
-                self._scan_node(arg, state, deferred_fns)
-            for kw in node.keywords:
-                self._scan_node(kw.value, state, deferred_fns)
-            if bare_sink is not None:
-                self.sinks.append(f"line {lineno}: bare {bare_sink}()")
-            if check_sinks:
-                if pre_arg_state is not None:
-                    sinks_before = len(self.sinks)
-                    _check_call_sinks(pre_arg_state, node, resolved_mod, resolved_attr, lineno, self.sinks)
-                    if len(self.sinks) == sinks_before:
-                        _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)
-                else:
-                    _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)
-            _apply_dict_method_mutation(state, node, fn)
-            return
-
-        if isinstance(node, ast.If):
-            self._scan_node(node.test, state, deferred_fns)
-            self._run_branches([node.body, node.orelse], state, deferred_fns)
             return
         if isinstance(node, (ast.For, ast.AsyncFor)):
             self._scan_node(node.iter, state, deferred_fns)
@@ -663,45 +858,8 @@ class _PythonSinkAnalyzer:
                 self._scan_node(b_st, state, deferred_fns)
             return
 
-        if isinstance(node, ast.Assign):
-            # Python evaluates RHS before target expressions (e.g. `d[f("id")] = (f := os.system)`).
-            self._scan_node(node.value, state, deferred_fns)
-            for tgt in node.targets:
-                self._scan_node(tgt, state, deferred_fns)
-        else:
-            for child in ast.iter_child_nodes(node):
-                self._scan_node(child, state, deferred_fns)
-
-        # Update consts/dicts sequentially after scanning the assignment RHS;
-        # clear stale entries on non-literal reassignment so old values don't leak.
-        if isinstance(node, ast.Assign):
-            lineno = getattr(node, "lineno", 0)
-            if len(node.targets) > 1:
-                pre_state = state.copy()
-                pending: list[tuple[ast.AST, _Binding | None, bool]] = []
-                for tgt in node.targets:
-                    _check_ssl_attr_assign(pre_state, tgt, node.value, lineno, self.sinks)
-                    if isinstance(tgt, ast.Name):
-                        is_ambig_rhs = _resolve_expr(pre_state, node.value).ambig_mod
-                        pending.append((tgt, _compute_name_binding(pre_state, tgt.id, node.value), is_ambig_rhs))
-                    else:
-                        pending.append((tgt, None, False))
-                for tgt, bnd, is_ambig_rhs in pending:
-                    if isinstance(tgt, ast.Name) and bnd is not None:
-                        _apply_name_binding(state, tgt.id, bnd, ambig_mod=is_ambig_rhs)
-                    else:
-                        _assign_single(state, tgt, node.value, rhs_state=pre_state)
-            else:
-                for tgt in node.targets:
-                    _check_ssl_attr_assign(state, tgt, node.value, lineno, self.sinks)
-                    _assign_single(state, tgt, node.value)
-        elif isinstance(node, ast.AugAssign):
-            self._scan_aug_assign(node, state)
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            _check_ssl_attr_assign(state, node.target, node.value, getattr(node, "lineno", 0), self.sinks)
-            _assign_single(state, node.target, node.value)
-        elif isinstance(node, ast.NamedExpr):
-            _assign_single(state, node.target, node.value)
+        for child in ast.iter_child_nodes(node):
+            self._scan_node(child, state, deferred_fns)
 
 
 def _find_python_ast_sinks(tree: ast.AST) -> list[str]:

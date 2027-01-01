@@ -105,4 +105,4 @@ _SUBPROCESS_SHELL_POSITIONAL_FUNCS = frozenset({"Popen", "call", "check_call", "
 _TRY_STAR_CLS = getattr(ast, "TryStar", None)
 _MATCH_CLS = getattr(ast, "Match", None)
 _MAX_AST_DEPTH = 64
-_Binding = tuple[list[Any] | None, list[ast.AST] | None, tuple[str, str] | None, str | None]
+_Binding = tuple[tuple[Any, ...] | None, tuple[ast.AST, ...] | None, tuple[str, str] | None, str | None]

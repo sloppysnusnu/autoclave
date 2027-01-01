@@ -878,8 +878,45 @@ def _collapse_grouped_multiline_pipelines(scan_text: str) -> str:
     return "".join(grp_collapsed)
 
 
+_DEOBF_STRIP_TRANS = str.maketrans("", "", "\"'`^\\")
+_PIPELINE_GATE_KWS = (
+    "curl",
+    "wget",
+    "irm",
+    "iwr",
+    "invoke-restmethod",
+    "invoke-webrequest",
+    "base64",
+)
+_PS_IEX_KWS = ("iex", "invoke-expression", "scriptblock")
+_PS_DL_KWS = ("downloadstring", "irm", "iwr", "invoke-webrequest", "invoke-restmethod", "frombase64string")
+
+_DEOBF_EMPTY_QUOTE_FLAG_RE = re.compile(r"""(?<=[\s;|&(`])(?:""|'')+((?:["']?[-+/]{1,2}))""")
+_DEOBF_QUOTED_FLAG_RE = re.compile(
+    r"""(?<=[\s;|&(`])(["'])([-+/]{1,2}[A-Za-z][A-Za-z0-9_-]*)\1(?=\$?["']|\$\(|`|<|[:=]|\s|$|[;|&)])"""
+)
+_DEOBF_CHAINED_FLAG_RE = re.compile(
+    r"""(?<=[\s;|&(`])(["'])([-+/]{1,2}[A-Za-z0-9_-]*)\1((?:\\|\^|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9_-])+)"""
+)
+_DEOBF_INLINE_FLAG_RE = re.compile(
+    r"""(?<=[\s;|&(`])[\\^]?([-+/])((?:""|''|\\|\^|"[A-Za-z-]+"|'[A-Za-z-]+'|[A-Za-z-])+)(?=\$?["']|\$\(|`|<|[:=]|\s|$|[;|&)])"""
+)
+_DEOBF_INLINE_TOK_RE = re.compile(r"""(?<=[A-Za-z0-9_])["'\\`^]+(?=[A-Za-z0-9_])""")
+_DEOBF_BS_SPACE_RE = re.compile(r"\\+([ \t])")
+
+
 def _scan_multiline_pipelines(scan_text: str, scan_text_extra: str) -> tuple[bool, bool]:
     """Return `(has_pipe_shell, has_b64_exec)` across normal, ANSI-C decoded, and grouped lines."""
+    if not (
+        (scan_text and "|" in scan_text)
+        or (scan_text_extra and "|" in scan_text_extra)
+    ):
+        return False, False
+    if "$'" not in (scan_text or "") and "$'" not in (scan_text_extra or ""):
+        norm_a = scan_text.lower().translate(_DEOBF_STRIP_TRANS) if scan_text else ""
+        norm_b = scan_text_extra.lower().translate(_DEOBF_STRIP_TRANS) if scan_text_extra else ""
+        if not any(kw in norm_a or kw in norm_b for kw in _PIPELINE_GATE_KWS):
+            return False, False
     has_pipe_shell = False
     has_b64_exec = False
     for blob in (scan_text, scan_text_extra):
@@ -950,7 +987,10 @@ def _iter_shell_prefix_matches(line: str, kind: str) -> list[tuple[int, int]]:
     return out
 
 
-def _has_cmd_sub_download_linear(text_blob: str) -> bool:
+def _has_cmd_sub_download_linear(text_blob: str, *, _low: str | None = None) -> bool:
+    cl = _low if _low is not None else text_blob.lower()
+    if "curl" not in cl and "wget" not in cl:
+        return False
     for raw_line in text_blob.splitlines():
         lines_to_check = [raw_line]
         if "\\ " in raw_line or "\\\t" in raw_line:
@@ -968,7 +1008,10 @@ def _has_cmd_sub_download_linear(text_blob: str) -> bool:
     return False
 
 
-def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
+def _has_base64_cmd_sub_linear(text_blob: str, *, _low: str | None = None) -> bool:
+    cl = _low if _low is not None else text_blob.lower()
+    if "base64" not in cl:
+        return False
     for line in text_blob.splitlines():
         m = _EVAL_PREFIX_RE.search(line)
         while m:
@@ -1005,7 +1048,10 @@ def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
     return False
 
 
-def _has_eval_download_linear(text_blob: str) -> bool:
+def _has_eval_download_linear(text_blob: str, *, _low: str | None = None) -> bool:
+    cl = _low if _low is not None else text_blob.lower()
+    if "eval" not in cl or ("curl" not in cl and "wget" not in cl):
+        return False
     for line in text_blob.splitlines():
         m = _EVAL_PREFIX_RE.search(line)
         while m:
@@ -1017,7 +1063,12 @@ def _has_eval_download_linear(text_blob: str) -> bool:
     return False
 
 
-def _has_process_sub_download_linear(text_blob: str) -> bool:
+def _has_process_sub_download_linear(text_blob: str, *, _low: str | None = None) -> bool:
+    if "<(" not in text_blob and "<<<" not in text_blob:
+        return False
+    cl = _low if _low is not None else text_blob.lower()
+    if "curl" not in cl and "wget" not in cl:
+        return False
     for line in text_blob.splitlines():
         min_ps = 0
         for start_idx, end_idx in _iter_shell_prefix_matches(line, "proc_sub"):
@@ -1055,30 +1106,20 @@ def _has_process_sub_download_linear(text_blob: str) -> bool:
 
 def _deobf_flags_and_tokens(raw: str) -> tuple[str, str]:
     # 1. Strip empty-quote prefixes before flags (e.g. ""-c, ''-"c", """-c)
-    flag_deobf = re.sub(
-        r"""(?<=[\s;|&(`])(?:""|'')+((?:["']?[-+/]{1,2}))""",
-        r"\1",
-        raw,
-    )
+    flag_deobf = _DEOBF_EMPTY_QUOTE_FLAG_RE.sub(r"\1", raw)
     # 2. Unwrap full-quoted flags (e.g. '-d', "-c", "/ec", "-ec":...)
-    flag_deobf = re.sub(
-        r"""(?<=[\s;|&(`])(["'])([-+/]{1,2}[A-Za-z][A-Za-z0-9_-]*)\1(?=\$?["']|\$\(|`|<|[:=]|\s|$|[;|&)])""",
-        r"\2",
-        flag_deobf,
-    )
+    flag_deobf = _DEOBF_QUOTED_FLAG_RE.sub(r"\2", flag_deobf)
     # 3. Unwrap chained quoted/backslash flag segments (e.g. '--d'ecode, "-e"\c, ""-""c)
-    flag_deobf = re.sub(
-        r"""(?<=[\s;|&(`])(["'])([-+/]{1,2}[A-Za-z0-9_-]*)\1((?:\\|\^|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9_-])+)""",
+    flag_deobf = _DEOBF_CHAINED_FLAG_RE.sub(
         lambda m: m.group(2) + m.group(3).replace('"', "").replace("'", "").replace("\\", "").replace("^", ""),
         flag_deobf,
     )
     # 4. Unwrap leading backslash/caret or inline quote/backslash/caret inside flags (e.g. \-c, ^-ec, -^ec, -ec^, -'e'c:)
-    flag_deobf = re.sub(
-        r"""(?<=[\s;|&(`])[\\^]?([-+/])((?:""|''|\\|\^|"[A-Za-z-]+"|'[A-Za-z-]+'|[A-Za-z-])+)(?=\$?["']|\$\(|`|<|[:=]|\s|$|[;|&)])""",
+    flag_deobf = _DEOBF_INLINE_FLAG_RE.sub(
         lambda m: m.group(1) + m.group(2).replace('"', "").replace("'", "").replace("\\", "").replace("^", ""),
         flag_deobf,
     )
-    deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])["'\\`^]+(?=[A-Za-z0-9_])""", "", flag_deobf)
+    deobf_scan = _DEOBF_INLINE_TOK_RE.sub("", flag_deobf)
     return flag_deobf, deobf_scan
 
 
@@ -1091,7 +1132,7 @@ def _deobf_rce_text(raw: str) -> list[str]:
         out.append(deobf_scan)
     for base_cand in list(out):
         if "\\ " in base_cand or "\\\t" in base_cand:
-            bs_space_scan = re.sub(r"\\+([ \t])", r"\1", base_cand)
+            bs_space_scan = _DEOBF_BS_SPACE_RE.sub(r"\1", base_cand)
             if bs_space_scan != base_cand and bs_space_scan not in out:
                 out.append(bs_space_scan)
                 # Re-run flag deobfuscation after unescaping backslash-spaces (e.g. bash\ "-c"\ ...)
@@ -1121,16 +1162,28 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
     if has_b64_exec:
         found.append("base64-shell-exec")
     candidates = _build_rce_deobf_candidates(scan_text, scan_text_extra)
-    if any(_has_cmd_sub_download_linear(c) for c in candidates):
+    cand_lows = [(c, c.lower()) for c in candidates]
+    if any(_has_cmd_sub_download_linear(c, _low=cl) for c, cl in cand_lows):
         found.append("cmd-sub-shell")
-    if any(_has_base64_cmd_sub_linear(c) for c in candidates):
+    if any(_has_base64_cmd_sub_linear(c, _low=cl) for c, cl in cand_lows):
         found.append("base64-cmd-sub")
-    if any(_has_eval_download_linear(c) for c in candidates):
+    if any(_has_eval_download_linear(c, _low=cl) for c, cl in cand_lows):
         found.append("eval-download")
-    if any(_has_process_sub_download_linear(c) for c in candidates):
+    if any(_has_process_sub_download_linear(c, _low=cl) for c, cl in cand_lows):
         found.append("process-sub-shell")
     for label, pat in _SHELL_RCE_PATTERNS:
-        if any(pat.search(c) for c in candidates):
+        if label == "powershell-iex-download":
+            if any(
+                any(k in cl for k in _PS_IEX_KWS)
+                and any(k in cl for k in _PS_DL_KWS)
+                and pat.search(c)
+                for c, cl in cand_lows
+            ):
+                found.append(label)
+        elif label == "encoded-powershell":
+            if any(("powershell" in cl or "pwsh" in cl) and pat.search(c) for c, cl in cand_lows):
+                found.append(label)
+        elif any(pat.search(c) for c, _ in cand_lows):
             found.append(label)
     return found
 
@@ -1378,18 +1431,27 @@ def _find_prompt_injection_markers(
             no_fenced = chunk_text
             fenced_spans: list[tuple[int, int]] = []
             code_spans: list[tuple[int, int]] = []
-            raw_code_spans: list[tuple[int, int]] = []
             no_code = _strip_md_emphasis(no_fenced.replace("`", ""))
         else:
             fenced_spans = iter_fenced_code_spans(chunk_text)
-            no_fenced = sub_fenced_code(chunk_text, lambda s: "\n" * s.count("\n"))
+            if fenced_spans:
+                parts: list[str] = []
+                pos = 0
+                for fs, fe in fenced_spans:
+                    parts.append(chunk_text[pos:fs])
+                    parts.append("\n" * chunk_text.count("\n", fs, fe))
+                    pos = fe
+                parts.append(chunk_text[pos:])
+                no_fenced = "".join(parts)
+            else:
+                no_fenced = chunk_text
             code_spans = iter_inline_code_spans(no_fenced)
-            raw_code_spans = iter_inline_code_spans(chunk_text)
             no_code = _strip_md_emphasis(_unwrap_inline_words(no_fenced))
 
         fenced_starts = [fs for fs, _ in fenced_spans]
         code_starts = [cs for cs, _ in code_spans]
-        raw_code_starts = [cs for cs, _ in raw_code_spans]
+        raw_code_spans: list[tuple[int, int]] | None = None
+        raw_code_starts: list[int] | None = None
 
         def _within_spans(spans: list[tuple[int, int]], starts: list[int], start: int, end: int) -> bool:
             idx = bisect_right(starts, start) - 1
@@ -1413,8 +1475,6 @@ def _find_prompt_injection_markers(
                 xml_line = base_line if json_chunk else xml_cur_line
                 _add_hit("ERROR", f"Prompt-injection directive inside <{blk_tag.upper()}> block at line {xml_line}")
         comment_src = no_fenced if json_chunk else chunk_text
-        comment_code_spans = code_spans if json_chunk else raw_code_spans
-        comment_code_starts = code_starts if json_chunk else raw_code_starts
         cm_prev_pos = 0
         cm_cur_line = base_line
         for cm_start, cm_end in iter_html_comment_spans(comment_src):
@@ -1425,6 +1485,15 @@ def _find_prompt_injection_markers(
                 cm_prev_pos = cm_start
             if _within_spans(fenced_spans, fenced_starts, cm_start, cm_end):
                 continue
+            if json_chunk or not fenced_spans:
+                comment_code_spans = code_spans
+                comment_code_starts = code_starts
+            else:
+                if raw_code_spans is None:
+                    raw_code_spans = iter_inline_code_spans(chunk_text)
+                    raw_code_starts = [cs for cs, _ in raw_code_spans]
+                comment_code_spans = raw_code_spans
+                comment_code_starts = raw_code_starts if raw_code_starts is not None else []
             if _within_spans(comment_code_spans, comment_code_starts, cm_start, cm_end):
                 continue
             cm_txt = comment_src[cm_start:cm_end]
@@ -1436,8 +1505,20 @@ def _find_prompt_injection_markers(
         if not (
             ("ignore" in cl and ("instruction" in cl or "rule" in cl or "prompt" in cl))
             or ("disregard" in cl and ("instruction" in cl or "rule" in cl))
-            or ("user" in cl and ("hide" in cl or "not" in cl))
+            or (
+                "user" in cl
+                and (
+                    "hide" in cl
+                    or ("not" in cl and ("tell" in cl or "inform" in cl or "mention" in cl or "alert" in cl))
+                )
+            )
             or ("://" in cl and ("exfiltrate" in cl or "send" in cl or "post" in cl or "upload" in cl))
+        ):
+            return
+        if _PI_DIRECTIVE_RE.search(cleaned) is None and (
+            json_chunk
+            or ":" not in cl
+            or not any(k in cl for k in ("bad", "risky", "avoid", "block", "anti-pattern", "never"))
         ):
             return
         cleaned_lines = cleaned.splitlines()

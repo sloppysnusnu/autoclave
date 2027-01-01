@@ -974,16 +974,38 @@ def _lint_code_syntax_and_mcp(
 
     if not eff_skip_mcp:
         cleaned_code: str | None = None
+        py_run_mcp = True
         if ext == ".py":
-            cleaned_code = _strip_single_line_comments(text, ext)
-            for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(
-                text, ext, skip_external_syntax=skip_external_syntax, cleaned=cleaned_code
-            ):
-                findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
-            for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(
-                text, ext, skip_external_syntax=skip_external_syntax, cleaned=cleaned_code
-            ):
-                findings.append(_make_finding(sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", str(fp), msg, line_no))
+            tl = text.lower()
+            py_run_mcp = (
+                (
+                    ("0.0.0.0" in text or "::" in text or ":0" in text)
+                    and ("host" in tl or ".listen" in tl or ".bind" in tl or "httpserver" in tl or ".run" in tl)
+                )
+                or (("httpserver" in tl or ".bind" in tl) and ('""' in text or "''" in text))
+                or "HTTPServer" in text
+                or "BaseHTTPRequestHandler" in text
+                or "FastAPI" in text
+                or "Starlette" in text
+                or "web.Application" in text
+                or "uvicorn.run" in text
+                or "transport" in text
+                or "stdio" in text
+                or "sys.stdin" in text
+                or "unsafe-inline" in tl
+                or "<script" in tl
+                or ("<" + "/script") in tl
+            )
+            if py_run_mcp:
+                cleaned_code = _strip_single_line_comments(text, ext)
+                for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(
+                    text, ext, skip_external_syntax=skip_external_syntax, cleaned=cleaned_code
+                ):
+                    findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
+                for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(
+                    text, ext, skip_external_syntax=skip_external_syntax, cleaned=cleaned_code
+                ):
+                    findings.append(_make_finding(sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", str(fp), msg, line_no))
         elif ext in (".js", ".mjs", ".cjs", ".ts", ".mts"):
             if skip_external_syntax:
                 cleaned_code = _strip_single_line_comments(text, ext)
@@ -998,7 +1020,7 @@ def _lint_code_syntax_and_mcp(
                     text, ext, skip_external_syntax=False
                 ):
                     findings.append(_make_finding(sev, code, str(fp), msg, line_no))
-        if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".mts", ".py"):
+        if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".mts", ".py") and (ext != ".py" or py_run_mcp):
             for sev, msg, line_no in _find_mcp_app_unsafe_html(text, ext, cleaned=cleaned_code):
                 findings.append(_make_finding(sev, "MCP_APP_UNSAFE_HTML", str(fp), msg, line_no))
     elif ext in (".js", ".mjs", ".cjs") and not skip_external_syntax and batch is not None:

@@ -36,7 +36,7 @@ _DICT_GET_METHODS = frozenset({"get", "setdefault", "pop"})
 _CONTAINER_TAGS = frozenset({"__globals__", "__sys_modules__"})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ExprResult:
     """Structured result of resolving an AST expression."""
 
@@ -335,6 +335,10 @@ def _resolve_dict_lookup(
     return _pick_best_result(cands)
 
 
+_EMPTY_EXPR_RESULT = _ExprResult()
+_RESOLVABLE_NODE_TYPES = frozenset((_BoundSym, ast.Name, ast.Attribute, ast.Subscript, ast.IfExp, ast.BoolOp, ast.Call))
+
+
 def _resolve_expr(
     state: _ScopeState,
     node: ast.AST,
@@ -343,16 +347,18 @@ def _resolve_expr(
     _memo: dict[tuple[int, int], _ExprResult] | None = None,
 ) -> _ExprResult:
     """Unified depth- and budget-bounded recursive expression resolver."""
+    while type(node) is ast.NamedExpr:
+        node = node.value
+    if type(node) not in _RESOLVABLE_NODE_TYPES:
+        return _EMPTY_EXPR_RESULT
     if _depth > _MAX_RESOLVE_DEPTH:
-        return _ExprResult()
+        return _EMPTY_EXPR_RESULT
     if _budget is None:
         _budget = [512]
     if _memo is None:
         _memo = {}
     if _budget[0] <= 0:
-        return _ExprResult()
-    while isinstance(node, ast.NamedExpr):
-        node = node.value
+        return _EMPTY_EXPR_RESULT
     mkey = (id(node), _depth)
     if mkey in _memo:
         return _memo[mkey]

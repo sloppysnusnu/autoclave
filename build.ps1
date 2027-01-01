@@ -76,6 +76,7 @@ foreach ($r in $Runtime) { if (-not (Test-Path -LiteralPath (Join-Path $Src $r))
 # Build optional zero-dep Rust native prefilter when cargo is present and -SkipNative is not set.
 $NativeSrcDir = Join-Path $SrcFull 'native'
 $NativeStageDir = Join-Path $SrcFull 'lib\_native'
+$DeployNative = $false
 if (-not $SkipNative -and (Test-Path -LiteralPath (Join-Path $NativeSrcDir 'Cargo.toml'))) {
     $cargoExe = Get-Command cargo -ErrorAction SilentlyContinue
     if ($cargoExe) {
@@ -94,6 +95,7 @@ if (-not $SkipNative -and (Test-Path -LiteralPath (Join-Path $NativeSrcDir 'Carg
         # Stage only the compiled shared library (no *.pdb, *.lib, *.exp).
         @(Get-ChildItem -LiteralPath $NativeStageDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'autoclave_prefilter.dll' }) | Remove-Item -Recurse -Force
         Copy-Item -LiteralPath $builtDll -Destination (Join-Path $NativeStageDir 'autoclave_prefilter.dll') -Force
+        $DeployNative = $true
     } else {
         Write-Host 'cargo not found in PATH; deploying pure-Python fallback without native prefilter.'
     }
@@ -106,11 +108,22 @@ $ShippedReadme = Format-ShippedReadme -SourcePath (Join-Path $Src 'README.md')
 $SrcCounts = Invoke-StrictValidate -Target $SrcFull
 
 if (-not $SkipTests) {
+    $prevNoNative = $env:AUTOCLAVE_NO_NATIVE
     Push-Location $SrcFull
     try {
+        if (-not $DeployNative) {
+            $env:AUTOCLAVE_NO_NATIVE = '1'
+        }
         & python -B -m unittest discover -s tests -p 'test_*.py'
         if ($LASTEXITCODE -ne 0) { throw "Tests failed ($LASTEXITCODE)" }
     } finally {
+        if (-not $DeployNative) {
+            if ($null -eq $prevNoNative) {
+                Remove-Item Env:AUTOCLAVE_NO_NATIVE -ErrorAction SilentlyContinue
+            } else {
+                $env:AUTOCLAVE_NO_NATIVE = $prevNoNative
+            }
+        }
         Pop-Location
     }
 }
@@ -126,13 +139,13 @@ foreach ($r in $Runtime) {
         [System.IO.File]::WriteAllText($destReadme, $ShippedReadme, [System.Text.UTF8Encoding]::new($false))
     } elseif (Test-Path -LiteralPath $s -PathType Container) {
         $xdArgs = @('__pycache__', '.pytest_cache')
-        if ($SkipNative -and $r -eq 'lib') {
+        if (-not $DeployNative -and $r -eq 'lib') {
             $xdArgs += '_native'
         }
         $rcArgs = @($s, (Join-Path $Dest $r), '/MIR', '/R:2', '/W:1', '/XD') + $xdArgs + @('/XF', '*.pyc', '*.pdb', '*.lib', '*.exp', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
         & robocopy @rcArgs | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $r ($LASTEXITCODE)" }
-        if ($SkipNative -and $r -eq 'lib') {
+        if (-not $DeployNative -and $r -eq 'lib') {
             $staleNative = Join-Path $Dest 'lib\_native'
             if (Test-Path -LiteralPath $staleNative) {
                 Remove-Item -LiteralPath $staleNative -Recurse -Force

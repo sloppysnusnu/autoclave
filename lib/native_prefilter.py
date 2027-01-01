@@ -222,13 +222,21 @@ def scan_file_flags(
     backend: str | None = None,
 ) -> int | None:
     """Scan BOM-stripped raw file bytes and return conservative bitflags, or None to use pure Python."""
-    backend_code = _resolve_backend_code(backend)
-    if is_native_disabled(no_native=no_native):
+    env = os.environ
+    if backend is None:
+        raw_be = env.get("AUTOCLAVE_NATIVE_BACKEND")
+        backend_code = BACKEND_AUTO if (raw_be is None or raw_be == "" or raw_be == "auto") else _resolve_backend_code(raw_be)
+    else:
+        backend_code = _resolve_backend_code(backend)
+    if no_native:
+        return None
+    raw_no = env.get("AUTOCLAVE_NO_NATIVE")
+    if raw_no and _env_truthy("AUTOCLAVE_NO_NATIVE"):
         return None
     n = len(data)
     if n < min_bytes:
         return None
-    fn = _load_scan_fn()
+    fn = _SCAN_FN if _LOAD_ATTEMPTED else _load_scan_fn()
     if fn is None:
         return None
     return int(fn(data, n, backend_code))

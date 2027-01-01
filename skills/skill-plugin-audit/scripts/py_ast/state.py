@@ -34,8 +34,8 @@ class _ScopeState:
     mods: dict[str, str] = field(default_factory=dict)
     sys_modules: dict[str, str] = field(default_factory=dict)
     syms: dict[str, tuple[str, str]] = field(default_factory=dict)
-    consts: dict[str, list[Any]] = field(default_factory=dict)
-    dicts: dict[str, list[ast.AST]] = field(default_factory=dict)
+    consts: dict[str, tuple[Any, ...]] = field(default_factory=dict)
+    dicts: dict[str, tuple[ast.AST, ...]] = field(default_factory=dict)
     shadowed: set[str] = field(default_factory=set)
     ambiguous_mods: set[str] = field(default_factory=set)
 
@@ -44,8 +44,8 @@ class _ScopeState:
             mods=self.mods.copy() if self.mods else {},
             sys_modules=self.sys_modules.copy() if self.sys_modules else {},
             syms=self.syms.copy() if self.syms else {},
-            consts={k: v.copy() for k, v in self.consts.items()} if self.consts else {},
-            dicts={k: v.copy() for k, v in self.dicts.items()} if self.dicts else {},
+            consts=self.consts.copy() if self.consts else {},
+            dicts=self.dicts.copy() if self.dicts else {},
             shadowed=self.shadowed.copy() if self.shadowed else set(),
             ambiguous_mods=self.ambiguous_mods.copy() if self.ambiguous_mods else set(),
         )
@@ -62,10 +62,10 @@ class _ScopeState:
             self.syms.update(snap.syms)
         self.consts.clear()
         if snap.consts:
-            self.consts.update({k: v.copy() for k, v in snap.consts.items()})
+            self.consts.update(snap.consts)
         self.dicts.clear()
         if snap.dicts:
-            self.dicts.update({k: v.copy() for k, v in snap.dicts.items()})
+            self.dicts.update(snap.dicts)
         self.shadowed.clear()
         if snap.shadowed:
             self.shadowed.update(snap.shadowed)
@@ -124,26 +124,38 @@ class _ScopeState:
         for k, vals in final_state.consts.items():
             if k in merged.shadowed:
                 continue
-            dst_c = merged.consts.setdefault(k, [])
+            existing_c = merged.consts.get(k)
+            if existing_c is None:
+                merged.consts[k] = vals[-16:] if len(vals) > 16 else vals
+                continue
+            if existing_c is vals or (
+                existing_c == vals and all(type(x) is type(y) for x, y in zip(existing_c, vals))
+            ):
+                continue
+            dst_c = list(existing_c)
             seen_c = {(type(x), x) for x in dst_c}
             for v in vals:
                 sig = (type(v), v)
                 if sig not in seen_c:
                     seen_c.add(sig)
                     dst_c.append(v)
-            if len(dst_c) > 16:
-                merged.consts[k] = dst_c[-16:]
+            merged.consts[k] = tuple(dst_c[-16:])
         for k, nodes in final_state.dicts.items():
             if k in merged.shadowed:
                 continue
-            dst_d = merged.dicts.setdefault(k, [])
+            existing_d = merged.dicts.get(k)
+            if existing_d is None:
+                merged.dicts[k] = nodes[-64:] if len(nodes) > 64 else nodes
+                continue
+            if existing_d is nodes or existing_d == nodes:
+                continue
+            dst_d = list(existing_d)
             seen_d = {id(n) for n in dst_d}
             for dn in nodes:
                 if id(dn) not in seen_d:
                     seen_d.add(id(dn))
                     dst_d.append(dn)
-            if len(dst_d) > 64:
-                merged.dicts[k] = dst_d[-64:]
+            merged.dicts[k] = tuple(dst_d[-64:])
         for k, m in final_state.sys_modules.items():
             if k not in merged.sys_modules or m.lower() in _DANGER_MODS:
                 merged.sys_modules[k] = m
@@ -160,15 +172,198 @@ class _BoundSym(ast.AST):
         self.sym = sym
 
 
+def _consts_equal(a: dict[str, tuple[Any, ...]], b: dict[str, tuple[Any, ...]]) -> bool:
+    if a is b:
+        return True
+    if a != b:
+        return False
+    for k, av in a.items():
+        bv = b[k]
+        if av is not bv and not all(type(x) is type(y) for x, y in zip(av, bv)):
+            return False
+    return True
+
+
+def _merge_two_branch_states(
+    target: _ScopeState,
+    pre_shadowed: set[str],
+    b0: _ScopeState,
+    b1: _ScopeState,
+) -> None:
+    b0_consts, b1_consts = b0.consts, b1.consts
+    same_consts = _consts_equal(b0_consts, b1_consts)
+    if same_consts:
+        out_c: dict[str, tuple[Any, ...]] | None = None
+    else:
+        out_c = b0_consts.copy()
+        for k, v1 in b1_consts.items():
+            v0 = out_c.get(k)
+            if v0 is None:
+                out_c[k] = v1[-16:] if len(v1) > 16 else v1
+            elif v0 is v1:
+                continue
+            elif v0 == v1 and all(type(x) is type(y) for x, y in zip(v0, v1)):
+                continue
+            else:
+                merged_c = list(v0)
+                seen_c = {(type(x), x) for x in merged_c}
+                for v in v1:
+                    sig = (type(v), v)
+                    if sig not in seen_c:
+                        seen_c.add(sig)
+                        merged_c.append(v)
+                out_c[k] = tuple(merged_c[-16:])
+
+    b0_dicts, b1_dicts = b0.dicts, b1.dicts
+    same_dicts = b0_dicts is b1_dicts or b0_dicts == b1_dicts
+    if same_dicts:
+        out_d: dict[str, tuple[ast.AST, ...]] | None = None
+    else:
+        out_d = b0_dicts.copy()
+        for k, v1 in b1_dicts.items():
+            v0 = out_d.get(k)
+            if v0 is None:
+                out_d[k] = v1[-64:] if len(v1) > 64 else v1
+            elif v0 is v1 or v0 == v1:
+                continue
+            else:
+                merged_d = list(v0)
+                seen_d = {id(n) for n in merged_d}
+                for dn in v1:
+                    if id(dn) not in seen_d:
+                        seen_d.add(id(dn))
+                        merged_d.append(dn)
+                out_d[k] = tuple(merged_d[-64:])
+
+    b0_syms, b1_syms = b0.syms, b1.syms
+    same_syms = b0_syms is b1_syms or b0_syms == b1_syms
+    if same_syms:
+        out_s: dict[str, tuple[str, str]] | None = None
+    else:
+        out_s = b0_syms.copy()
+        for k, sym1 in b1_syms.items():
+            sym0 = out_s.get(k)
+            if sym0 is sym1 or sym0 == sym1:
+                continue
+            is_safe_1 = sym1[0] == "yaml" and sym1[1] in _PY_SAFE_YAML_LOADERS
+            if sym0 is None:
+                if not is_safe_1:
+                    out_s[k] = sym1
+            elif sym0[0] == "yaml" and sym0[1] in _PY_SAFE_YAML_LOADERS:
+                if not is_safe_1:
+                    out_s[k] = sym1
+            elif sym1[0].lower() in _DANGER_MODS and not is_safe_1 and not _is_danger_sym(sym0):
+                out_s[k] = sym1
+        for k, sym0 in b0_syms.items():
+            if sym0[0] == "yaml" and sym0[1] in _PY_SAFE_YAML_LOADERS and k not in b1_syms:
+                del out_s[k]
+
+    b0_mods, b1_mods = b0.mods, b1.mods
+    same_mods = b0_mods is b1_mods or b0_mods == b1_mods
+    if same_mods:
+        out_m: dict[str, str] | None = None
+        out_m_ref = b0_mods
+    else:
+        out_m = b0_mods.copy()
+        for k, mod1 in b1_mods.items():
+            mod0 = out_m.get(k)
+            if mod0 is mod1 or mod0 == mod1:
+                continue
+            if mod0 is None or (
+                _is_danger_mod_or_container(mod1)
+                and not _is_danger_mod_or_container(mod0)
+            ):
+                out_m[k] = mod1
+        out_m_ref = out_m
+
+    b0_sm, b1_sm = b0.sys_modules, b1.sys_modules
+    same_sm = b0_sm is b1_sm or b0_sm == b1_sm
+    if same_sm:
+        out_sm: dict[str, str] | None = None
+    else:
+        out_sm = b0_sm.copy()
+        for k, mod1 in b1_sm.items():
+            mod0 = out_sm.get(k)
+            if mod0 is mod1 or mod0 == mod1:
+                continue
+            if mod0 is None or mod1.lower() in _DANGER_MODS:
+                out_sm[k] = mod1
+
+    # Compute ambiguous_mods and shadowed BEFORE mutating target (handles target is b0 / target is b1).
+    out_ambig = b0.ambiguous_mods | b1.ambiguous_mods
+    if not same_mods:
+        for k, mod in out_m_ref.items():
+            if mod == "yaml" and (b0_mods.get(k) != "yaml" or b1_mods.get(k) != "yaml"):
+                out_ambig.add(k)
+
+    out_shadowed = set(pre_shadowed)
+    if "yaml" not in out_m_ref and (
+        ("yaml" in b0.shadowed or b0_mods.get("yaml") not in (None, "yaml"))
+        and ("yaml" in b1.shadowed or b1_mods.get("yaml") not in (None, "yaml"))
+    ):
+        out_shadowed.add("yaml")
+
+    if out_c is not None:
+        target.consts.clear()
+        target.consts.update(out_c)
+    elif target is not b0:
+        target.consts.clear()
+        if b0_consts:
+            target.consts.update(b0_consts)
+
+    if out_d is not None:
+        target.dicts.clear()
+        target.dicts.update(out_d)
+    elif target is not b0:
+        target.dicts.clear()
+        if b0_dicts:
+            target.dicts.update(b0_dicts)
+
+    if out_s is not None:
+        target.syms.clear()
+        target.syms.update(out_s)
+    elif target is not b0:
+        target.syms.clear()
+        if b0_syms:
+            target.syms.update(b0_syms)
+
+    if out_m is not None:
+        target.mods.clear()
+        target.mods.update(out_m)
+    elif target is not b0:
+        target.mods.clear()
+        if b0_mods:
+            target.mods.update(b0_mods)
+
+    if out_sm is not None:
+        target.sys_modules.clear()
+        target.sys_modules.update(out_sm)
+    elif target is not b0:
+        target.sys_modules.clear()
+        if b0_sm:
+            target.sys_modules.update(b0_sm)
+
+    target.ambiguous_mods.clear()
+    if out_ambig:
+        target.ambiguous_mods.update(out_ambig)
+    target.shadowed.clear()
+    if out_shadowed:
+        target.shadowed.update(out_shadowed)
+
+
 def _merge_branch_states(
     target: _ScopeState,
     pre_shadowed: set[str],
     branch_states: list[_ScopeState],
 ) -> None:
-    if not branch_states:
+    n_branches = len(branch_states)
+    if n_branches == 0:
         return
     first = branch_states[0]
-    if len(branch_states) == 1 or all(bs is first or bs == first for bs in branch_states[1:]):
+    if n_branches == 1 or all(
+        bs is first or (bs == first and _consts_equal(bs.consts, first.consts))
+        for bs in branch_states[1:]
+    ):
         if target is not first:
             target.restore(first)
         keep_yaml_shadow = "yaml" not in target.mods and (
@@ -180,79 +375,118 @@ def _merge_branch_states(
         if keep_yaml_shadow:
             target.shadowed.add("yaml")
         return
-    out_c: dict[str, list[Any]] = {}
-    out_c_seen: dict[str, set[tuple[type, Any]]] = {}
-    out_d: dict[str, list[ast.AST]] = {}
-    out_d_seen: dict[str, set[int]] = {}
-    out_s: dict[str, tuple[str, str]] = {}
-    out_m: dict[str, str] = {}
-    out_sm: dict[str, str] = {}
-    for b_state in branch_states:
-        for k, vals in b_state.consts.items():
-            seen = out_c_seen.setdefault(k, set())
-            lst = out_c.setdefault(k, [])
-            for v in vals:
-                sig = (type(v), v)
-                if sig not in seen:
-                    seen.add(sig)
-                    lst.append(v)
-            if len(lst) > 16:
-                out_c[k] = lst[-16:]
-        for k, nodes in b_state.dicts.items():
-            seen_d = out_d_seen.setdefault(k, set())
-            lst_d = out_d.setdefault(k, [])
-            for dn in nodes:
-                if id(dn) not in seen_d:
-                    seen_d.add(id(dn))
-                    lst_d.append(dn)
-            if len(lst_d) > 64:
-                out_d[k] = lst_d[-64:]
-        for k, sym in b_state.syms.items():
-            is_safe_y = sym[0] == "yaml" and sym[1] in _PY_SAFE_YAML_LOADERS
-            if k not in out_s:
-                out_s[k] = sym
-            elif out_s[k][0] == "yaml" and out_s[k][1] in _PY_SAFE_YAML_LOADERS and not is_safe_y:
-                out_s[k] = sym
-            elif sym[0].lower() in _DANGER_MODS and not is_safe_y and not _is_danger_sym(out_s[k]):
-                out_s[k] = sym
-        for k, mod in b_state.mods.items():
-            if k not in out_m or (
-                _is_danger_mod_or_container(mod)
-                and not _is_danger_mod_or_container(out_m[k])
-            ):
-                out_m[k] = mod
-        for k, mod in b_state.sys_modules.items():
-            if k not in out_sm or mod.lower() in _DANGER_MODS:
-                out_sm[k] = mod
-    # Only retain a safe YAML loader if EVERY branch binds it to a safe YAML loader
-    for k in list(out_s.keys()):
-        sym = out_s[k]
-        if sym[0] == "yaml" and sym[1] in _PY_SAFE_YAML_LOADERS:
-            if not all(
-                (bs.syms.get(k) is not None and bs.syms[k][0] == "yaml" and bs.syms[k][1] in _PY_SAFE_YAML_LOADERS)
-                for bs in branch_states
-            ):
-                del out_s[k]
+    if n_branches == 2:
+        _merge_two_branch_states(target, pre_shadowed, first, branch_states[1])
+        return
+    rest_bs = branch_states[1:]
+    same_consts = all(bs is first or _consts_equal(bs.consts, first.consts) for bs in rest_bs)
+    same_dicts = all(bs is first or bs.dicts == first.dicts for bs in rest_bs)
+    same_syms = all(bs is first or bs.syms == first.syms for bs in rest_bs)
+    same_mods = all(bs is first or bs.mods == first.mods for bs in rest_bs)
+    same_sm = all(bs is first or bs.sys_modules == first.sys_modules for bs in rest_bs)
+    if not same_consts:
+        out_c_lists: dict[str, list[Any]] = {}
+        out_c_seen: dict[str, set[tuple[type, Any]]] = {}
+        for b_state in branch_states:
+            for k, vals in b_state.consts.items():
+                seen = out_c_seen.setdefault(k, set())
+                lst = out_c_lists.setdefault(k, [])
+                for v in vals:
+                    sig = (type(v), v)
+                    if sig not in seen:
+                        seen.add(sig)
+                        lst.append(v)
+                if len(lst) > 16:
+                    out_c_lists[k] = lst[-16:]
+        target.consts.clear()
+        target.consts.update({k: tuple(v) for k, v in out_c_lists.items()})
+    elif target is not first:
+        target.consts.clear()
+        if first.consts:
+            target.consts.update(first.consts)
+    if not same_dicts:
+        out_d_lists: dict[str, list[ast.AST]] = {}
+        out_d_seen: dict[str, set[int]] = {}
+        for b_state in branch_states:
+            for k, nodes in b_state.dicts.items():
+                seen_d = out_d_seen.setdefault(k, set())
+                lst_d = out_d_lists.setdefault(k, [])
+                for dn in nodes:
+                    if id(dn) not in seen_d:
+                        seen_d.add(id(dn))
+                        lst_d.append(dn)
+                if len(lst_d) > 64:
+                    out_d_lists[k] = lst_d[-64:]
+        target.dicts.clear()
+        target.dicts.update({k: tuple(v) for k, v in out_d_lists.items()})
+    elif target is not first:
+        target.dicts.clear()
+        if first.dicts:
+            target.dicts.update(first.dicts)
+    if not same_syms:
+        out_s: dict[str, tuple[str, str]] = {}
+        for b_state in branch_states:
+            for k, sym in b_state.syms.items():
+                is_safe_y = sym[0] == "yaml" and sym[1] in _PY_SAFE_YAML_LOADERS
+                if k not in out_s:
+                    out_s[k] = sym
+                elif out_s[k][0] == "yaml" and out_s[k][1] in _PY_SAFE_YAML_LOADERS and not is_safe_y:
+                    out_s[k] = sym
+                elif sym[0].lower() in _DANGER_MODS and not is_safe_y and not _is_danger_sym(out_s[k]):
+                    out_s[k] = sym
+        # Only retain a safe YAML loader if EVERY branch binds it to a safe YAML loader
+        for k in list(out_s.keys()):
+            sym = out_s[k]
+            if sym[0] == "yaml" and sym[1] in _PY_SAFE_YAML_LOADERS:
+                if not all(
+                    (bs.syms.get(k) is not None and bs.syms[k][0] == "yaml" and bs.syms[k][1] in _PY_SAFE_YAML_LOADERS)
+                    for bs in branch_states
+                ):
+                    del out_s[k]
+        target.syms.clear()
+        target.syms.update(out_s)
+    elif target is not first:
+        target.syms.clear()
+        if first.syms:
+            target.syms.update(first.syms)
+    if not same_mods:
+        out_m: dict[str, str] = {}
+        for b_state in branch_states:
+            for k, mod in b_state.mods.items():
+                if k not in out_m or (
+                    _is_danger_mod_or_container(mod)
+                    and not _is_danger_mod_or_container(out_m[k])
+                ):
+                    out_m[k] = mod
+        target.mods.clear()
+        target.mods.update(out_m)
+    elif target is not first:
+        target.mods.clear()
+        if first.mods:
+            target.mods.update(first.mods)
+    if not same_sm:
+        out_sm: dict[str, str] = {}
+        for b_state in branch_states:
+            for k, mod in b_state.sys_modules.items():
+                if k not in out_sm or mod.lower() in _DANGER_MODS:
+                    out_sm[k] = mod
+        target.sys_modules.clear()
+        target.sys_modules.update(out_sm)
+    elif target is not first:
+        target.sys_modules.clear()
+        if first.sys_modules:
+            target.sys_modules.update(first.sys_modules)
+    out_m_ref = target.mods
     out_ambig: set[str] = set()
     for bs in branch_states:
         out_ambig.update(bs.ambiguous_mods)
-    for k, mod in out_m.items():
+    for k, mod in out_m_ref.items():
         if mod == "yaml" and not all(bs.mods.get(k) == "yaml" for bs in branch_states):
             out_ambig.add(k)
-    target.consts.clear()
-    target.consts.update(out_c)
-    target.dicts.clear()
-    target.dicts.update(out_d)
-    target.syms.clear()
-    target.syms.update(out_s)
-    target.mods.clear()
-    target.mods.update(out_m)
-    target.sys_modules.clear()
-    target.sys_modules.update(out_sm)
     target.ambiguous_mods.clear()
     target.ambiguous_mods.update(out_ambig)
     out_shadowed = set(pre_shadowed)
-    if "yaml" not in out_m and all(
+    if "yaml" not in out_m_ref and all(
         "yaml" in bs.shadowed or (bs.mods.get("yaml") not in (None, "yaml"))
         for bs in branch_states
     ):
@@ -261,29 +495,93 @@ def _merge_branch_states(
     target.shadowed.update(out_shadowed)
 
 
+_TRY_NODE_TYPES = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+_MATCH_NODE_TYPE = getattr(ast, "Match", None)
+_BODY_ORELSE_TYPES = (ast.If, ast.For, ast.AsyncFor, ast.While)
+_BODY_ONLY_TYPES = (ast.With, ast.AsyncWith)
+
+
 def _iter_scope_stmts(stmts: list[ast.AST]) -> Iterator[ast.AST]:
     """Yield statements in a scope without descending into nested defs/classes (iterative)."""
     stack: list[ast.AST] = list(reversed(stmts))
     while stack:
         st = stack.pop()
         yield st
-        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        children: list[ast.AST] = []
-        for field_name in ("body", "orelse", "finalbody"):
-            sub = getattr(st, field_name, None)
-            if isinstance(sub, list):
-                children.extend(sub)
-        handlers = getattr(st, "handlers", None)
-        if isinstance(handlers, list):
-            for h in handlers:
-                children.extend(h.body)
-        cases = getattr(st, "cases", None)
-        if isinstance(cases, list):
-            for c in cases:
-                children.extend(c.body)
-        if children:
-            stack.extend(reversed(children))
+        cls = type(st)
+        if cls in _BODY_ORELSE_TYPES:
+            orelse = st.orelse  # type: ignore[attr-defined]
+            if orelse:
+                stack.extend(reversed(orelse))
+            body = st.body  # type: ignore[attr-defined]
+            if body:
+                stack.extend(reversed(body))
+        elif cls in _BODY_ONLY_TYPES:
+            body = st.body  # type: ignore[attr-defined]
+            if body:
+                stack.extend(reversed(body))
+        elif cls in _TRY_NODE_TYPES:
+            handlers = st.handlers  # type: ignore[attr-defined]
+            if handlers:
+                for h in reversed(handlers):
+                    if h.body:
+                        stack.extend(reversed(h.body))
+            finalbody = st.finalbody  # type: ignore[attr-defined]
+            if finalbody:
+                stack.extend(reversed(finalbody))
+            orelse = st.orelse  # type: ignore[attr-defined]
+            if orelse:
+                stack.extend(reversed(orelse))
+            body = st.body  # type: ignore[attr-defined]
+            if body:
+                stack.extend(reversed(body))
+        elif _MATCH_NODE_TYPE is not None and cls is _MATCH_NODE_TYPE:
+            cases = st.cases  # type: ignore[attr-defined]
+            if cases:
+                for c in reversed(cases):
+                    if c.body:
+                        stack.extend(reversed(c.body))
+
+
+def _iter_scope_import_stmts(stmts: list[ast.AST]) -> Iterator[ast.AST]:
+    """Yield only Import/ImportFrom statements in a scope without descending into nested defs/classes."""
+    stack: list[ast.AST] = list(reversed(stmts))
+    while stack:
+        st = stack.pop()
+        cls = type(st)
+        if cls is ast.Import or cls is ast.ImportFrom:
+            yield st
+        elif cls in _BODY_ORELSE_TYPES:
+            orelse = st.orelse  # type: ignore[attr-defined]
+            if orelse:
+                stack.extend(reversed(orelse))
+            body = st.body  # type: ignore[attr-defined]
+            if body:
+                stack.extend(reversed(body))
+        elif cls in _BODY_ONLY_TYPES:
+            body = st.body  # type: ignore[attr-defined]
+            if body:
+                stack.extend(reversed(body))
+        elif cls in _TRY_NODE_TYPES:
+            handlers = st.handlers  # type: ignore[attr-defined]
+            if handlers:
+                for h in reversed(handlers):
+                    if h.body:
+                        stack.extend(reversed(h.body))
+            finalbody = st.finalbody  # type: ignore[attr-defined]
+            if finalbody:
+                stack.extend(reversed(finalbody))
+            orelse = st.orelse  # type: ignore[attr-defined]
+            if orelse:
+                stack.extend(reversed(orelse))
+            body = st.body  # type: ignore[attr-defined]
+            if body:
+                stack.extend(reversed(body))
+        elif _MATCH_NODE_TYPE is not None and cls is _MATCH_NODE_TYPE:
+            cases = st.cases  # type: ignore[attr-defined]
+            if cases:
+                for c in reversed(cases):
+                    if c.body:
+                        stack.extend(reversed(c.body))
 
 
 def _apply_import_stmt(
@@ -387,7 +685,7 @@ def _apply_import_stmt(
 
 def _collect_scope_imports(body_nodes: list[ast.AST], state: _ScopeState) -> None:
     top_ids = {id(n) for n in body_nodes}
-    for st in _iter_scope_stmts(body_nodes):
+    for st in _iter_scope_import_stmts(body_nodes):
         _apply_import_stmt(st, state, sequential=False, conditional=(id(st) not in top_ids))
 
 

@@ -55,7 +55,7 @@ Exit codes: `0` when findings are below `--fail-on`, `1` when findings meet `--f
 ### GitHub Actions (SARIF 2.1.0)
 
 ```yaml
-- uses: sloppysnusnu/autoclave@v1.1.0 # or ./ for a local checkout
+- uses: sloppysnusnu/autoclave@v1.1.1 # or ./ for a local checkout
   with:
     workspace: "."
     harness: "all"

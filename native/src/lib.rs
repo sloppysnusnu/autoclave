@@ -219,6 +219,22 @@ fn verify_pair_at(data: &[u8], i: usize, flags: &mut u32, seen_css: &mut bool) {
     }
 }
 
+/// Exact lead-byte bitmask for bytes in `0xC0..=0xFF` that can start an invisible UTF-8 sequence:
+/// `{0xC2, 0xCD, 0xD8, 0xE1, 0xE2, 0xE3, 0xEF, 0xF3}`.
+const INV_LEAD_MASK_C0: u64 = (1u64 << (0xC2 - 0xC0))
+    | (1u64 << (0xCD - 0xC0))
+    | (1u64 << (0xD8 - 0xC0))
+    | (1u64 << (0xE1 - 0xC0))
+    | (1u64 << (0xE2 - 0xC0))
+    | (1u64 << (0xE3 - 0xC0))
+    | (1u64 << (0xEF - 0xC0))
+    | (1u64 << (0xF3 - 0xC0));
+
+#[inline]
+const fn is_invisible_lead_byte(b: u8) -> bool {
+    b >= 0xC0 && ((INV_LEAD_MASK_C0 >> (b - 0xC0)) & 1) != 0
+}
+
 #[inline]
 const fn swar_repeat(b: u8) -> u64 {
     (b as u64) * 0x0101_0101_0101_0101u64
@@ -236,20 +252,15 @@ const fn swar_has_zero(x: u64) -> u64 {
 fn swar_step_8(
     data: &[u8],
     base_pos: usize,
-    valid_len: usize,
+    valid_mask: u64,
+    pair_valid_mask: u64,
     w0: u64,
     w1: u64,
     flags: &mut u32,
     seen_at: &mut bool,
     seen_css: &mut bool,
 ) {
-    let valid_mask: u64 = if valid_len >= 8 {
-        0x8080_8080_8080_8080u64
-    } else {
-        0x8080_8080_8080_8080u64 >> ((8 - valid_len) * 8)
-    };
-
-    // 1. NUL (0x00) and ESC (0x1B)
+    // 1. NUL (0x00), ESC (0x1B), and invisible UTF-8 lead bytes only
     if (*flags & FLAG_INVISIBLE_CANDIDATE) == 0 {
         let ctl = (swar_has_zero(w0) | swar_has_zero(w0 ^ swar_repeat(0x1B))) & valid_mask;
         if ctl != 0 {
@@ -259,7 +270,8 @@ fn swar_step_8(
             while non_ascii != 0 {
                 let lane = (non_ascii.trailing_zeros() / 8) as usize;
                 non_ascii &= non_ascii - 1;
-                if is_invisible_utf8_at(data, base_pos + lane) {
+                let idx = base_pos + lane;
+                if is_invisible_lead_byte(data[idx]) && is_invisible_utf8_at(data, idx) {
                     *flags |= FLAG_INVISIBLE_CANDIDATE;
                     break;
                 }
@@ -272,16 +284,10 @@ fn swar_step_8(
         *seen_at = true;
     }
 
-    // 3. 2-byte pair candidates (only positions with i + 1 < data.len())
-    let pair_len = data.len().saturating_sub(1).saturating_sub(base_pos).min(valid_len);
-    if pair_len == 0 {
+    // 3. 2-byte pair candidates
+    if pair_valid_mask == 0 {
         return;
     }
-    let pair_valid_mask: u64 = if pair_len >= 8 {
-        0x8080_8080_8080_8080u64
-    } else {
-        0x8080_8080_8080_8080u64 >> ((8 - pair_len) * 8)
-    };
 
     let m_k = swar_has_zero(w0 ^ swar_repeat(b'k'))
         & (swar_has_zero(w1 ^ swar_repeat(b'-')) | swar_has_zero(w1 ^ swar_repeat(b'_')));
@@ -292,7 +298,13 @@ fn swar_step_8(
     let m_go = swar_has_zero(w0 ^ swar_repeat(b'G')) & swar_has_zero(w1 ^ swar_repeat(b'O'));
     let m_pr = swar_has_zero(w0 ^ swar_repeat(b'P')) & swar_has_zero(w1 ^ swar_repeat(b'R'));
     let m_cs = swar_has_zero(w0 ^ swar_repeat(b':')) & swar_has_zero(w1 ^ swar_repeat(b'/'));
-    let m_a = swar_has_zero(w0 ^ swar_repeat(b'A'));
+    let m_a = swar_has_zero(w0 ^ swar_repeat(b'A'))
+        & (swar_has_zero(w1 ^ swar_repeat(b'I'))
+            | swar_has_zero(w1 ^ swar_repeat(b'K'))
+            | swar_has_zero(w1 ^ swar_repeat(b'S'))
+            | swar_has_zero(w1 ^ swar_repeat(b'B'))
+            | swar_has_zero(w1 ^ swar_repeat(b'C'))
+            | swar_has_zero(w1 ^ swar_repeat(b'3')));
 
     let mut hits = (m_k | m_gh | m_b | m_xo | m_yj | m_go | m_pr | m_cs | m_a) & pair_valid_mask;
     while hits != 0 {
@@ -304,6 +316,7 @@ fn swar_step_8(
 
 /// Portable 64-bit SWAR scanner (64B chunks + zero-padded `[u8; 64]` tail buffer).
 fn scan_swar(data: &[u8]) -> u32 {
+    const FULL_MASK: u64 = 0x8080_8080_8080_8080u64;
     let len = data.len();
     let mut flags: u32 = 0;
     let mut seen_at = false;
@@ -311,14 +324,24 @@ fn scan_swar(data: &[u8]) -> u32 {
     let mut pos: usize = 0;
 
     // Main loop: process 64 bytes per iteration while `pos + 65 <= len`
-    // so `w1` at `pos + 57..pos + 65` never reads past `data.len()`.
+    // so `w1` at `pos + 56..pos + 64` can read `data[pos + 64]` without over-reading.
     while pos + 65 <= len {
         let mut off = 0usize;
         while off < 64 {
             let p = pos + off;
             let w0 = u64::from_le_bytes(data[p..p + 8].try_into().unwrap());
-            let w1 = u64::from_le_bytes(data[p + 1..p + 9].try_into().unwrap());
-            swar_step_8(data, p, 8, w0, w1, &mut flags, &mut seen_at, &mut seen_css);
+            let w1 = (w0 >> 8) | ((data[p + 8] as u64) << 56);
+            swar_step_8(
+                data,
+                p,
+                FULL_MASK,
+                FULL_MASK,
+                w0,
+                w1,
+                &mut flags,
+                &mut seen_at,
+                &mut seen_css,
+            );
             off += 8;
         }
         if seen_at && seen_css {
@@ -330,21 +353,42 @@ fn scan_swar(data: &[u8]) -> u32 {
         pos += 64;
     }
 
-    // Tail: `1..=64` bytes copied into a zero-padded stack `[u8; 64]` buffer (plus 1 zero sentinel
-    // for shifted `w1` reads) — zero slice over-reads past `data.len()`.
+    // Tail: `1..=64` bytes copied into a zero-padded stack `[u8; 64]` buffer.
     let rem = len - pos;
     if rem > 0 {
         let mut tail = [0u8; 64];
         tail[..rem].copy_from_slice(&data[pos..len]);
         let mut off = 0usize;
         while off < rem {
+            let base_pos = pos + off;
             let valid = (rem - off).min(8);
+            let valid_mask: u64 = if valid >= 8 {
+                FULL_MASK
+            } else {
+                FULL_MASK >> ((8 - valid) * 8)
+            };
+            let pair_len = len.saturating_sub(1).saturating_sub(base_pos).min(valid);
+            let pair_valid_mask: u64 = if pair_len == 0 {
+                0
+            } else if pair_len >= 8 {
+                FULL_MASK
+            } else {
+                FULL_MASK >> ((8 - pair_len) * 8)
+            };
             let w0 = u64::from_le_bytes(tail[off..off + 8].try_into().unwrap());
-            let mut b1 = [0u8; 8];
-            let avail1 = 64usize.saturating_sub(off + 1).min(8);
-            b1[..avail1].copy_from_slice(&tail[off + 1..off + 1 + avail1]);
-            let w1 = u64::from_le_bytes(b1);
-            swar_step_8(data, pos + off, valid, w0, w1, &mut flags, &mut seen_at, &mut seen_css);
+            let next_b = if off + 8 < 64 { tail[off + 8] } else { 0 };
+            let w1 = (w0 >> 8) | ((next_b as u64) << 56);
+            swar_step_8(
+                data,
+                base_pos,
+                valid_mask,
+                pair_valid_mask,
+                w0,
+                w1,
+                &mut flags,
+                &mut seen_at,
+                &mut seen_css,
+            );
             off += 8;
         }
     }
@@ -434,10 +478,22 @@ fn scan_avx2(data: &[u8]) -> u32 {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
+    // Invisible UTF-8 lead-byte LUT: {0xC2, 0xCD, 0xD8, 0xE1, 0xE2, 0xE3, 0xEF, 0xF3}.
+    const INV_LO_16: [u8; 16] = [
+        0x00, 0x08, 0x11, 0xA0, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x40,
+    ];
+    const INV_HI_16: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x03, 0x04, 0x78, 0x80,
+    ];
+
     let c0_lo = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(C0_LO_16.as_ptr() as *const __m128i) });
     let c0_hi = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(C0_HI_16.as_ptr() as *const __m128i) });
     let c1_lo = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(C1_LO_16.as_ptr() as *const __m128i) });
     let c1_hi = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(C1_HI_16.as_ptr() as *const __m128i) });
+    let inv_lo = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(INV_LO_16.as_ptr() as *const __m128i) });
+    let inv_hi = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(INV_HI_16.as_ptr() as *const __m128i) });
     let low_nib = _mm256_set1_epi8(0x0F);
     let zero = _mm256_setzero_si256();
     let v_esc = _mm256_set1_epi8(0x1B);
@@ -448,6 +504,50 @@ fn scan_avx2(data: &[u8]) -> u32 {
     let mut seen_at = false;
     let mut seen_css = false;
     let mut pos: usize = 0;
+
+    macro_rules! check_invis_non_ascii {
+        ($v0:expr, $base_pos:expr, $mask:expr) => {{
+            let v0 = $v0;
+            let lo = _mm256_and_si256(v0, low_nib);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(v0, 4), low_nib);
+            let lead = _mm256_and_si256(
+                _mm256_shuffle_epi8(inv_lo, lo),
+                _mm256_shuffle_epi8(inv_hi, hi),
+            );
+            let mut hits = (!(_mm256_movemask_epi8(_mm256_cmpeq_epi8(lead, zero)) as u32)) & $mask;
+            while hits != 0 {
+                let lane = hits.trailing_zeros() as usize;
+                hits &= hits - 1;
+                if is_invisible_utf8_at(data, $base_pos + lane) {
+                    flags |= FLAG_INVISIBLE_CANDIDATE;
+                    break;
+                }
+            }
+        }};
+    }
+
+    macro_rules! pair_hits_32 {
+        ($v0:expr, $v1:expr) => {{
+            let v0 = $v0;
+            let v1 = $v1;
+            let v0_lo = _mm256_and_si256(v0, low_nib);
+            let v0_hi = _mm256_and_si256(_mm256_srli_epi16(v0, 4), low_nib);
+            let cl0 = _mm256_and_si256(
+                _mm256_shuffle_epi8(c0_lo, v0_lo),
+                _mm256_shuffle_epi8(c0_hi, v0_hi),
+            );
+
+            let v1_lo = _mm256_and_si256(v1, low_nib);
+            let v1_hi = _mm256_and_si256(_mm256_srli_epi16(v1, 4), low_nib);
+            let cl1 = _mm256_and_si256(
+                _mm256_shuffle_epi8(c1_lo, v1_lo),
+                _mm256_shuffle_epi8(c1_hi, v1_hi),
+            );
+
+            let both = _mm256_and_si256(cl0, cl1);
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(both, zero)) as u32)
+        }};
+    }
 
     macro_rules! step32 {
         ($base_pos:expr, $valid_len:expr, $v0:expr, $v1:expr) => {{
@@ -461,33 +561,19 @@ fn scan_avx2(data: &[u8]) -> u32 {
                 (1u32 << valid_len) - 1
             };
 
-            // 1. NUL / ESC / non-ASCII UTF-8 invisible chars
             if (flags & FLAG_INVISIBLE_CANDIDATE) == 0 {
                 let ctl = _mm256_or_si256(_mm256_cmpeq_epi8(v0, zero), _mm256_cmpeq_epi8(v0, v_esc));
                 if ((_mm256_movemask_epi8(ctl) as u32) & valid_mask) != 0 {
                     flags |= FLAG_INVISIBLE_CANDIDATE;
-                } else {
-                    let mut non_ascii = (_mm256_movemask_epi8(v0) as u32) & valid_mask;
-                    while non_ascii != 0 {
-                        let lane = non_ascii.trailing_zeros() as usize;
-                        non_ascii &= non_ascii - 1;
-                        if is_invisible_utf8_at(data, base_pos + lane) {
-                            flags |= FLAG_INVISIBLE_CANDIDATE;
-                            break;
-                        }
-                    }
+                } else if ((_mm256_movemask_epi8(v0) as u32) & valid_mask) != 0 {
+                    check_invis_non_ascii!(v0, base_pos, valid_mask);
                 }
             }
 
-            // 2. '@' for URL cred anchor
-            if !seen_at {
-                let at_m = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_at)) as u32) & valid_mask;
-                if at_m != 0 {
-                    seen_at = true;
-                }
+            if !seen_at && ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_at)) as u32) & valid_mask) != 0 {
+                seen_at = true;
             }
 
-            // 3. 2-byte pair LUT
             let pair_len = len.saturating_sub(1).saturating_sub(base_pos).min(valid_len);
             if pair_len > 0 {
                 let pair_mask: u32 = if pair_len >= 32 {
@@ -495,24 +581,7 @@ fn scan_avx2(data: &[u8]) -> u32 {
                 } else {
                     (1u32 << pair_len) - 1
                 };
-
-                let v0_lo = _mm256_and_si256(v0, low_nib);
-                let v0_hi = _mm256_and_si256(_mm256_srli_epi16(v0, 4), low_nib);
-                let cl0 = _mm256_and_si256(
-                    _mm256_shuffle_epi8(c0_lo, v0_lo),
-                    _mm256_shuffle_epi8(c0_hi, v0_hi),
-                );
-
-                let v1_lo = _mm256_and_si256(v1, low_nib);
-                let v1_hi = _mm256_and_si256(_mm256_srli_epi16(v1, 4), low_nib);
-                let cl1 = _mm256_and_si256(
-                    _mm256_shuffle_epi8(c1_lo, v1_lo),
-                    _mm256_shuffle_epi8(c1_hi, v1_hi),
-                );
-
-                let both = _mm256_and_si256(cl0, cl1);
-                let is_zero = _mm256_cmpeq_epi8(both, zero);
-                let mut hits = (!(_mm256_movemask_epi8(is_zero) as u32)) & pair_mask;
+                let mut hits = pair_hits_32!(v0, v1) & pair_mask;
                 while hits != 0 {
                     let lane = hits.trailing_zeros() as usize;
                     hits &= hits - 1;
@@ -522,14 +591,69 @@ fn scan_avx2(data: &[u8]) -> u32 {
         }};
     }
 
-    // Main loop: 64 bytes per iteration while `pos + 65 <= len`.
-    while pos + 65 <= len {
+    // Specialized 64-byte main loop: single 32B load per chunk, cross-lane alignr for shifted `v1`,
+    // and combined 64B mask checks to minimize branch overhead on clean files.
+    while pos + 96 <= len {
         let p = unsafe { data.as_ptr().add(pos) };
         let v0a = unsafe { _mm256_loadu_si256(p as *const __m256i) };
-        let v1a = unsafe { _mm256_loadu_si256(p.add(1) as *const __m256i) };
-        step32!(pos, 32, v0a, v1a);
         let v0b = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
+        let v0c = unsafe { _mm256_loadu_si256(p.add(64) as *const __m256i) };
+        let v1a = _mm256_alignr_epi8(_mm256_permute2x128_si256(v0a, v0b, 0x21), v0a, 1);
+        let v1b = _mm256_alignr_epi8(_mm256_permute2x128_si256(v0b, v0c, 0x21), v0b, 1);
+
+        if (flags & FLAG_INVISIBLE_CANDIDATE) == 0 {
+            let ctl_a = _mm256_or_si256(_mm256_cmpeq_epi8(v0a, zero), _mm256_cmpeq_epi8(v0a, v_esc));
+            let ctl_b = _mm256_or_si256(_mm256_cmpeq_epi8(v0b, zero), _mm256_cmpeq_epi8(v0b, v_esc));
+            if _mm256_movemask_epi8(_mm256_or_si256(ctl_a, ctl_b)) != 0 {
+                flags |= FLAG_INVISIBLE_CANDIDATE;
+            } else {
+                let na_a = _mm256_movemask_epi8(v0a) as u32;
+                let na_b = _mm256_movemask_epi8(v0b) as u32;
+                if (na_a | na_b) != 0 {
+                    if na_a != 0 {
+                        check_invis_non_ascii!(v0a, pos, u32::MAX);
+                    }
+                    if (flags & FLAG_INVISIBLE_CANDIDATE) == 0 && na_b != 0 {
+                        check_invis_non_ascii!(v0b, pos + 32, u32::MAX);
+                    }
+                }
+            }
+        }
+
+        if !seen_at {
+            let at_both = _mm256_or_si256(
+                _mm256_cmpeq_epi8(v0a, v_at),
+                _mm256_cmpeq_epi8(v0b, v_at),
+            );
+            if _mm256_movemask_epi8(at_both) != 0 {
+                seen_at = true;
+            }
+        }
+
+        let mut hits: u64 = (pair_hits_32!(v0a, v1a) as u64) | ((pair_hits_32!(v0b, v1b) as u64) << 32);
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            verify_pair_at(data, pos + lane, &mut flags, &mut seen_css);
+        }
+
+        if seen_at && seen_css {
+            flags |= FLAG_URL_CRED_ANCHOR;
+        }
+        if flags == ALL_FLAGS {
+            return flags;
+        }
+        pos += 64;
+    }
+
+    // Remaining >= 65 bytes (single 64B chunk)
+    if pos + 65 <= len {
+        let p = unsafe { data.as_ptr().add(pos) };
+        let v0a = unsafe { _mm256_loadu_si256(p as *const __m256i) };
+        let v0b = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
+        let v1a = _mm256_alignr_epi8(_mm256_permute2x128_si256(v0a, v0b, 0x21), v0a, 1);
         let v1b = unsafe { _mm256_loadu_si256(p.add(33) as *const __m256i) };
+        step32!(pos, 32, v0a, v1a);
         step32!(pos + 32, 32, v0b, v1b);
         if seen_at && seen_css {
             flags |= FLAG_URL_CRED_ANCHOR;

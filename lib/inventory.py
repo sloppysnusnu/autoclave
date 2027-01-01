@@ -33,6 +33,14 @@ from .yaml_frontmatter import parse_frontmatter, parse_frontmatter_mapping
 _TOKEN_CHUNK_RE = re.compile(
     r"[A-Za-z0-9_]+|\r\n|[\r\n]|[ \t]+|[\u2e80-\U0010ffff]+|[\x80-\u2e7f]+|[\x21-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7e]+|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+"
 )
+_ASCII_WEIGHT_TRANS: dict[int, int | None] = {
+    cp: (
+        None
+        if (cp in (0x09, 0x20, 0x5F) or 0x30 <= cp <= 0x39 or 0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A)
+        else (0x32 if (cp < 0x20 or cp == 0x7F) else 0x31)
+    )
+    for cp in range(128)
+}
 VALID_TOKEN_MODES = {"content_aware", "simple"}
 
 
@@ -44,6 +52,12 @@ def estimate_tokens(text: str, mode: str = "content_aware") -> int:
     if mode == "simple":
         return math.ceil(len(text) / 4)
     # Exact integer arithmetic in hundredths of a token to avoid IEEE-754 float ceil drift
+    if text.isascii():
+        non25 = text.translate(_ASCII_WEIGHT_TRANS)
+        n50 = non25.count("2")
+        n45 = len(non25) - n50
+        hundredths = 25 * len(text) + 20 * n45 + 25 * n50 - 50 * text.count("\r\n")
+        return max(1, (hundredths + 99) // 100)
     hundredths = 0
     for m in _TOKEN_CHUNK_RE.finditer(text):
         tok = m.group(0)
